@@ -1,0 +1,121 @@
+const assert=require('node:assert/strict');
+const fs=require('node:fs'),path=require('node:path'), os=require('node:os');
+const {spawn}=require('node:child_process');
+const {connect}=require('../src/bridge.cjs');
+const {estimateUSD,Logs,uuid}=require('../src/usage.cjs');
+const sampleIds=process.argv.slice(2);
+assert.ok(sampleIds.every(i=>uuid.test(i)));
+const logs=sampleIds.length ? new Logs() : null;
+const dir=fs.mkdtempSync(path.join(os.tmpdir(),'lens-fixture-'));
+const file=path.join(dir,'index.html');
+const url=require('node:url').pathToFileURL(file).href;
+const id='01988888-0000-7000-a000-111111111111';
+const second='01988888-0000-7000-a000-222222222222';
+fs.writeFileSync(file,`<meta charset="UTF-8"><style>body{background:#fbfbfc;font:14px system-ui;color:#202124}#composer{position:absolute;left:51px;top:461px;width:418px;padding:17px 20px;text-align:right;border-radius:20px;background:white;border:1px solid #0002;box-shadow:0 3px 9px #0001}
+#icon{display:inline-block;width:12px;height:12px;margin-right:10px;border-radius:50%;border:3px solid #ddd;border-top-color:#757879;vertical-align:middle}
+#native{background:black;color:white;position:absolute;left:220px;top:415px;padding:10px;border-radius:10px}</style>
+<div id="composer"><span id="icon" role="img" aria-label="背景信息使用率：22%"></span>GPT-6.3 Astra　高</div>
+<script>
+const el=document.querySelector('#icon');
+el.__reactFiber$test={memoizedProps:{},return:{memoizedProps:{contextUsage:{usedTokens:109248,contextWindow:486400}},
+  updateQueue:{memoCache:{data:[[{value:{kind:'local',conversationId:'${id}'}},'${id}',{last:{totalTokens:109248},modelContextWindow:486400}]]}}}};
+function nativeTip(){
+  const t=document.createElement('div');
+  t.id='native';t.setAttribute('data-radix-popper-content-wrapper','');
+  t.innerHTML='<div class="Tooltip-QFtnx6" data-side="top" data-state="delayed-open"><div class="flex w-38 flex-col gap-0.5 text-center">背景信息窗口：22% 已用</div></div>';
+  document.body.append(t);
+  window.initialOpacity=getComputedStyle(t).opacity;
+}
+el.onpointerenter=nativeTip;
+el.onpointerleave=()=>document.querySelector('#native')?.remove();
+</script>`);
+const child=spawn('/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',['--user-data-dir='+dir,'--no-first-run','--no-default-browser-check','--disable-background-networking','--headless=new','--window-size=700,740','--force-device-scale-factor=2','--remote-debugging-pipe',url],{stdio:['ignore','ignore','pipe','pipe','pipe']});
+child.stderr.on('data',()=>{});
+const usage=(input,cached,output,reasoning)=>({input,cached,output,reasoning,total:input+output});
+const data={last:usage(108512,107520,736,216),turn:usage(634927,505212,3854,1056),total:usage(2059134,1921700,12622,3914),first:usage(103140,9728,302,64),count:6,limit:486400,stamp:Date.now()};
+for(const col of [data.last,data.turn,data.total]) col.usd=estimateUSD(col,'gpt-6.3-astra');
+let reads=0,success=false;
+const wait=ms=>new Promise(r=>setTimeout(r,ms));
+const timeout=setTimeout(()=>{console.error('test timeout');child.kill();process.exitCode=1},24000);
+child.on('exit',()=>{fs.rmSync(dir,{recursive:true,force:true});clearTimeout(timeout);if(!success)process.exitCode=1});
+const send=connect(child,{read(i){reads++;return sampleIds.includes(i) ? logs.read(i) : i===id?data:null}},u=>u===url,async sid=>{
+  function call(method,params={}){return new Promise(resolve=>send(method,params,sid,resolve))}
+  async function run(expression){const r=await call('Runtime.evaluate',{expression,returnByValue:true});return r?.result?.value}
+  try{
+    await call('Page.bringToFront');
+    await call('Emulation.setFocusEmulationEnabled',{enabled:true});
+    await wait(400);
+    const [x,y]=await run('(()=>{let r=document.querySelector("#icon").getBoundingClientRect();return [r.x+7,r.y+7]})()');
+    const move=(x,y)=>call('Input.dispatchMouseEvent',{type:'mouseMoved',x,y});
+    // A tooltip created before the first log response must never paint.
+    await run('nativeTip()');
+    assert.equal(await run('window.initialOpacity'),'0');
+    await run('document.querySelector("#native").remove()');
+    assert.equal(await run(`(()=>{ const t=document.createElement('div'); t.setAttribute('role','tooltip');
+      t.textContent='模型切换';document.body.append(t);const v=getComputedStyle(t).opacity;t.remove();return v; })()`),'1');
+    await move(x,y);await wait(1100);
+    assert.equal(await run('window.initialOpacity'),'0');
+    const content='document.querySelector("#context-lens-panel")?.shadowRoot.textContent';
+    const actual=await run(content);
+
+    console.log('reads',reads,'panel',actual?.replace(/\s+/g,' '));
+    assert.ok(actual?.includes('9.4%'));
+    assert.ok(actual.includes('消费$0.0362$0.6273$1.07'),actual);
+    assert.ok(!actual.includes('输入已含缓存'));
+    assert.equal(await run('getComputedStyle(document.querySelector("#native")).opacity'),'0');
+    console.log(await run(`[innerWidth,innerHeight,document.elementFromPoint(${x},${y})?.id,JSON.stringify(document.querySelector('#context-lens-panel').getBoundingClientRect())]`));
+    const snap=await call('Page.captureScreenshot',{format:'png',clip:{x:104,y:26,width:496,height:512,scale:1}});
+    fs.writeFileSync('preview.png',Buffer.from(snap.data,'base64'));
+    data.count=9;await wait(950);assert.ok((await run(content)).includes('本轮请求数9'));
+    await run('el.__reactFiber$test.return.updateQueue.memoCache.data[0][0].value.conversationId="'+second+'"');
+    await wait(1000);
+    const missing=await run(content);
+    assert.ok(missing.includes('未找到本地用量明细') && missing.includes('109,248'));
+    assert.ok(!missing.includes('消费'));
+    assert.equal(await run('getComputedStyle(document.querySelector("#native")).opacity'),'0');
+    await run('el.onpointerleave=null');
+    await move(10,10);
+    assert.equal(await run('getComputedStyle(document.querySelector("#native")).opacity'),'0');
+    const end=reads;await wait(950);assert.equal(reads,end);
+    await run(`document.getElementById('native')?.remove();
+      const composer=document.getElementById('composer');
+      composer.setAttribute('data-codex-composer-root','');
+      const target=document.createElement('button');
+      target.dataset.composerNavigationTarget='reasoning';
+      target.textContent='GPT-6.3 Astra';
+      target.__reactFiber$test={memoizedProps:{},return:{memoizedProps:{conversationId:'${id}'}}};
+      composer.replaceChildren(el,target)`);
+    const ring='[data-context-lens-ring]';
+    const quantity=()=>run(`document.querySelectorAll('${ring}').length`);
+    await wait(200);
+    assert.equal(await quantity(),0);
+    await run('el.remove()');
+    await wait(180);
+    assert.equal(await quantity(),1);
+    for(const sample of [id,...sampleIds]){
+      if(sample!==id){
+        await run(`target.__reactFiber$test.return.memoizedProps.conversationId='${sample}';target.dataset.threadId='${sample}'`);
+        await wait(180);
+      }
+      const point=await run(`(()=>{const r=document.querySelector('${ring}').getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2]})()`);
+      await move(...point);
+      let report;
+      for(let attempt=0;attempt<30;attempt++){
+        await wait(100);report=await run(content);
+        if(report?.includes('会话累计')) break;
+      }
+      const v=sample===id ? data : await logs.read(sample);
+      const label=(100*v.last.total/v.limit).toFixed(1)+'%';
+      assert.ok(report?.includes('最近记录') && report.includes(label) && report.includes(v.total.total.toLocaleString('en-US')));
+      console.log('fallback hover verified', label);
+      await move(10,10);
+    }
+    await run('composer.insertBefore(el,target)');
+    await wait(200);assert.equal(await quantity(),0);
+    await run('el.remove();target.dataset.composerNavigationTarget="permissions"');
+    await wait(200);assert.equal(await quantity(),1);
+    await run('composer.replaceChildren()');
+    await wait(200);assert.equal(await quantity(),0);
+    console.log('native hidden before data, during hover, without logs and after leave / other tooltips / refresh / idle OK'); success=true;
+  }catch(e){console.error(e);process.exitCode=1}finally{send('Browser.close');}
+},()=>{console.error('pipe unavailable');child.kill()});
