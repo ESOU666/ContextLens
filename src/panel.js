@@ -34,7 +34,8 @@
   .line.sub{line-height:19px}.line.sub span:first-child{padding-left:8px;color:#9ca3ac}
   .total{border-top:1px solid #ffffff17;margin-top:7px;padding-top:6px;font-weight:600}
   .cost{font-weight:600;color:#84dfc9}
-  footer{margin-top:6px;justify-content:flex-end}
+  footer{margin-top:6px}
+  footer span:last-child{margin-left:auto}
   `;
   // Match only the desktop composer's context card. The rule is in place
   // before a tooltip is mounted, including while logs load and during exit.
@@ -191,10 +192,15 @@
       <header>${usage?.contextWindow?'上下文窗口':'上下文窗口 · 最近记录'}<span>${pc.toFixed(1)}% 已用</span></header>
       <div class="bar"><div style="width:${pc}%;${pc>85?'background:#ffca87':''}"></div></div>
       <div class="pair"><small>${fmt(used)} / ${fmt(limit)}</small><small>剩余 ${fmt(Math.max(0,limit-used))}</small></div>`;
-    if (!data?.last) return render(heading+'<footer>'+notice+'</footer></section>');
+    const remaining=Number.isFinite(data?.remaining) ? data.remaining+'%' : '—';
+    const quota='<span>剩余额度 '+remaining+'</span>';
+    if (!data?.last) {
+      const summary=data ? '<div class="pair"><small>近三小时总消费</small><strong>'+cost({usd:data.recentUSD})+'</strong></div>' : '';
+      return render(heading+summary+'<footer>'+(data?quota:'')+'<span>'+notice+'</span></footer></section>');
+    }
     const stamp=Number.isFinite(data.stamp)?new Date(data.stamp).toTimeString().slice(0,8):'—';
     render(heading+`<div class="stats"><div><small>本轮首请求命中率</small><strong class="${data.first?.input && data.first.cached<data.first.input/2?'gold':'mint'}">${pct(data.first)}</strong></div>
-      <div><small>首请求未缓存</small><strong>${fmt(miss(data.first))}</strong></div>
+      <div><small>近三小时总消费</small><strong>${cost({usd:data.recentUSD})}</strong></div>
       <div><small>本轮请求数</small><strong>${data.pending?'等待中':fmt(data.count||null)}</strong></div></div>
       <div class="line head"><span>Token</span><span>最近请求</span><span>本轮</span><span>会话累计</span></div>
       ${row('输入',v=>fmt(v?.input))}
@@ -205,7 +211,7 @@
       ${row('含推理',v=>fmt(v?.reasoning),'sub')}
       ${row('合计',v=>fmt(v?.total),'total')}
       ${row('消费',cost,'cost')}
-      <footer>更新于 ${stamp}</footer>
+      <footer>${quota}<span>更新于 ${stamp}</span></footer>
     </section>`);
   }
   function render(html){
@@ -233,7 +239,7 @@
   function over(e){
     const icon=e.target.closest?.(nativeSelector);
     if (!icon || icon===anchor || (!fallbackTargets.has(icon) && !isNative(icon))) return;
-    end();anchor=icon;timer=setInterval(request,850);request();
+    end();anchor=icon;timer=setInterval(request,1000);request();
   }
   document.addEventListener('pointerover',over,true);
   document.addEventListener('pointerout',e=>{

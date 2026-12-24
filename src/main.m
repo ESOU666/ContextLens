@@ -20,6 +20,7 @@ int main(int argc,char **argv){
         alert(@"未找到 ChatGPT 的运行组件",@"请确认 ChatGPT.app 位于「应用程序」中，并包含内置 Node。",@"好");return 1;
     }
     if([NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.openai.codex"].count){
+        if(argc>1 && !strcmp(argv[1],"--auto")) return 0;
         alert(@"ChatGPT 正在运行",@"为保护进行中的任务，Context Lens 不会强制重启。请等任务结束，在 ChatGPT 中按 ⌘Q 完全退出，再双击 Context Lens。",@"好");return 0;
     }
     NSString *script=[NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"bridge.cjs"];

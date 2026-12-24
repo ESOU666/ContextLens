@@ -78,6 +78,13 @@ function checked(root,file,id) {
   if (['sessions','archived_sessions'].some(dir=>real.startsWith(path.join(root,dir)+path.sep))
       && matches(real,id)) return real;
 }
+function indexedLog(root,id,file) {
+  if (!uuid.test(id) || typeof file!=='string' || !matches(file,id)) return;
+  const plain=file.replace(/\.zst$/,'');
+  for (const candidate of [plain,plain+'.zst']) {
+    if (fs.existsSync(candidate)) return checked(root,candidate,id);
+  }
+}
 function locate(root,id) {
   const dbPath=path.join(root,'state_5.sqlite');
   if (fs.existsSync(dbPath)) {
@@ -86,12 +93,8 @@ function locate(root,id) {
       const {DatabaseSync}=require('node:sqlite');
       db=new DatabaseSync(dbPath,{readOnly:true});
       const file=db.prepare('SELECT rollout_path FROM threads WHERE id = ?').get(id)?.rollout_path;
-      if (file && matches(file,id)) {
-        const plain=file.replace(/\.zst$/,'');
-        for (const candidate of [plain,plain+'.zst']) {
-          if (fs.existsSync(candidate)) return checked(root,candidate,id);
-        }
-      }
+      const indexed=indexedLog(root,id,file);
+      if (indexed) return indexed;
     } catch {} finally {db?.close()}
   }
   const ms=parseInt(id.replaceAll('-','').slice(0,12),16);
@@ -113,21 +116,29 @@ function locate(root,id) {
 
 // Old clients emit cumulative token_count snapshots, including repeated
 // snapshots on rate-limit changes. Price each increment at that turn's rate.
-function legacyUsage(s,info,stamp) {
+function legacyUsage(s,info,stamp,ordinal) {
   const last=metrics(info.last_token_usage), total=metrics(info.total_token_usage);
   if (!last) return;
   if (total && s.total && total.input===s.total.input && total.output===s.total.output &&
       total.cached===s.total.cached) return;
-  const previous=s.total;
+  let previous=s.total;
   s.last=last; s.total=total; s.stamp=stamp;
   const model=s.contextModel ?? s.model;
   const tier=s.contextTier ?? s.tier;
-  // Early forks can begin with inherited, context-only snapshots before
-  // their first task. Keep the baseline for subtraction, not billing.
-  if (s.fork && !s.turnId && !model && !last.input && !last.output && last.total>0) return;
+  // Old forks either replay the whole prefix or begin with a cumulative
+  // baseline. Only the latter needs an external price for inherited use.
+  if (s.fork && !s.turnId && !model && !last.input && !last.output && last.total>0) {
+    s.opening=total;
+    s.legacyUSD=0;
+    return;
+  }
   // A compaction snapshot may contain context size but no last-request breakdown.
   if (last.total===last.input+last.output) last.usd=estimateUSD(last,model,tier);
   if(!total) return;
+  if (s.fork && !previous && last.total===last.input+last.output) {
+    const baseline=opening(total,last);
+    if (baseline?.total) previous=s.opening=baseline;
+  }
   const input=total.input-(previous?.input??0), output=total.output-(previous?.output??0);
   const cached=total.cached==null || (previous && previous.cached==null)
     ? null : total.cached-(previous?.cached??0);
@@ -135,10 +146,12 @@ function legacyUsage(s,info,stamp) {
     (previous || (input===last.input && output===last.output && cached===last.cached));
   const delta=complete ? {input,output,cached} : null;
   const usd=estimateUSD(delta,model,tier);
+  if (s.recent && stamp>=s.since && (delta || last.input || last.output))
+    s.recent.push({stamp,usd,key:s.id+'/'+stamp+'/'+signature(total)});
   s.legacyUSD=addCost(s.legacyUSD,usd);
   if (s.legacyUSD!=null) {
-    total.usd=s.legacyUSD;
-    s.checkpoints?.set(signature(total),s.legacyUSD);
+    total.usd=s.opening?.total ? null : s.legacyUSD;
+    s.checkpoints?.set(signature(total),{usd:s.legacyUSD,ordinal});
   }
   if (!s.turnId || !delta) return;
   const prior=s.turn;
@@ -170,10 +183,16 @@ function opening(total,last) {
 function consume(s, line) {
   // Never parse or store chat text, tool responses, auth data, or prompts.
   const head = line.subarray(0,200).toString();
-  // Read only the fork flag from the metadata header (not its instructions).
+  // Read only the current thread's ancestry, never instructions or a replayed header.
   if (/^\{[^{}]*"type"\s*:\s*"session_meta"/.test(head)) {
     const meta=line.subarray(0,2048).toString().split('"base_instructions"')[0];
-    if (meta.includes(s.id) && /"forked_from_id"\s*:\s*"[a-f0-9-]{36}"/i.test(meta)) s.fork=true;
+    if (meta.match(/"id"\s*:\s*"([^"]+)"/)?.[1]===s.id) {
+      const parent=meta.match(/"forked_from_id"\s*:\s*"([a-f0-9-]{36})"/i)?.[1];
+      if (parent && uuid.test(parent)) {
+        s.fork=parent;
+        s.boundary=number(Number(meta.match(/"forked_from_ordinal_exclusive"\s*:\s*(\d+)/)?.[1]));
+      }
+    }
     return;
   }
   if (line.length > 65536 || !/"type"\s*:\s*"(token_usage_record|event_msg|turn_context)"/.test(head)) return;
@@ -198,9 +217,17 @@ function consume(s, line) {
       if (s.contextTurn!==p.turn_id) s.contextModel=s.contextTier=undefined;
       s.limit=number(p.model_context_window) ?? s.limit;
     }
+    if (p.type==='token_count' && s.recent) {
+      const limits=p.rate_limits, primary=limits?.primary, stamp=Date.parse(row.timestamp);
+      if ((!limits?.limit_id || limits.limit_id==='codex') && Number.isFinite(primary?.used_percent)
+          && primary.used_percent>=0 && primary.used_percent<=100 && stamp>=(s.quota?.stamp??0)) {
+        s.quota={stamp,remaining:Math.round(100-primary.used_percent),
+          expires:number(primary.resets_at)*1000 || stamp+(number(primary.window_minutes)||180)*60000};
+      }
+    }
     if (p.type==='token_count' && p.info) {
       s.limit=number(p.info.model_context_window) ?? s.limit;
-      if (!s.modern && !s.foreign) legacyUsage(s,p.info,Date.parse(row.timestamp));
+      if (!s.modern && !s.foreign) legacyUsage(s,p.info,Date.parse(row.timestamp),row.ordinal);
     }
     return;
   }
@@ -214,12 +241,11 @@ function consume(s, line) {
     s.seen.add(p.response_id);
   }
   if (!s.modern) {
-    s.opening=opening(metrics(p.thread_token_usage),last);
-    if (s.opening && signature(s.opening)===signature(s.total) && s.legacyUSD!=null) {
-      s.pricedTokens=s.total.total;
+    const baseline=opening(metrics(p.thread_token_usage),last);
+    if (baseline && signature(baseline)===signature(s.total) && s.legacyUSD!=null) {
+      s.pricedTokens=baseline.total-(s.opening?.total??0);
       s.threadUSD=s.legacyUSD;
-      s.opening=null;
-    }
+    } else s.opening=baseline;
   }
   if (!s.modern || p.turn_id!==s.turnId) {s.turnId=p.turn_id;s.count=0;s.first=null}
   s.modern=true; s.pending=false;
@@ -231,6 +257,8 @@ function consume(s, line) {
   s.threadUSD=addCost(s.threadUSD, last.usd);
   s.first ??= last; s.count++; s.last=last; s.turn=metrics(p.turn_token_usage);
   s.total=metrics(p.thread_token_usage); s.stamp=Date.parse(row.timestamp);
+  if (s.recent && s.stamp>=s.since)
+    s.recent.push({stamp:s.stamp,usd:last.usd,key:p.response_id || s.id+'/'+s.stamp+'/'+signature(s.total)});
   s.requestSum=s.count===1 ? last.total : s.requestSum+last.total;
   if (s.turn) s.turn.usd=s.turn.total===s.requestSum ? s.turnUSD : null;
   // Never label the price of one surviving segment as the cost of the whole chat.
@@ -238,7 +266,7 @@ function consume(s, line) {
   if (s.total) {
     s.total.usd=s.total.total===s.pricedTokens ? s.threadUSD : null;
     if (s.checkpoints && s.total.cached!=null && s.total.total===s.pricedTokens+(s.opening?.total??0))
-      s.checkpoints.set(signature(s.total),s.threadUSD);
+      s.checkpoints.set(signature(s.total),{usd:s.threadUSD,ordinal:row.ordinal});
   }
 }
 
@@ -272,39 +300,166 @@ async function scan(s,st,compressed) {
   } else await pipeline(file,sink);
 }
 
-// A resumed chat can be split across files, sometimes with a discarded tail.
-// Only join identical thread IDs at exact input, cache and output checkpoints.
-async function priorCost(root,s) {
-  const basename=path.basename(s.file);
-  if (!basename.includes('-'+s.id+'_')) return s.fork ? 0 : null;
-  const candidates=[];
-  for (const name of ['sessions','archived_sessions']) {
-    const dir=path.join(root,name);
-    if(!fs.existsSync(dir)) continue;
-    const files=await fs.promises.readdir(dir,{recursive:name==='sessions'});
-    for (const f of files) {
-      if (!matches(f,s.id) || path.basename(f)>=basename) continue;
-      const file=checked(root,path.join(dir,f),s.id);
-      if(file && file!==s.file && !(file.endsWith('.zst') && fs.existsSync(file.slice(0,-4)))) candidates.push(file);
+// Keep only numerical checkpoints and lineage for an old log. Sibling forks
+// can reuse the same decompression, even when their split points differ.
+class HistoryCosts {
+  constructor(root) {
+    this.root=root;
+    this.parts=new Map();
+  }
+  async index(file,id) {
+    const st=fs.statSync(file);
+    const prev=this.parts.get(file);
+    this.parts.delete(file);
+    if (prev && prev.ino===st.ino && prev.size===st.size && prev.mtime===st.mtimeMs) {
+      this.parts.set(file,prev);
+      return prev.value;
+    }
+    const part={file,id,count:0,offset:0,checkpoints:new Map()};
+    const value=scan(part,st,file.endsWith('.zst')).then(()=>{
+      const {fork,boundary,opening,checkpoints}=part;
+      return {fork,boundary,opening,checkpoints};
+    });
+    this.parts.set(file,{ino:st.ino,size:st.size,mtime:st.mtimeMs,value});
+    if (this.parts.size>32) this.parts.delete(this.parts.keys().next().value);
+    try {return await value}
+    catch (err) {
+      if (this.parts.get(file)?.value===value) this.parts.delete(file);
+      throw err;
     }
   }
-  candidates.sort((a,b)=>path.basename(b).localeCompare(path.basename(a)));
-  let target=s.opening,usd=0;
-  for (const file of candidates) {
-    const part={file,id:s.id,count:0,offset:0,checkpoints:new Map()};
-    await scan(part,fs.statSync(file),file.endsWith('.zst'));
-    const price=part.checkpoints.get(signature(target));
-    if(price==null) continue;
-    usd+=price;
-    target=part.opening;
-    if(!target?.total || (part.fork && !path.basename(file).includes('-'+s.id+'_'))) return usd;
+  async priorCost(s) {
+    let target=s.opening,usd=0,id=s.id,current=s.file,limit=null;
+    const visited=new Set();
+    // A resumed chat can have older segments with a discarded tail. List
+    // candidate names once per lookup, only if a split segment is involved.
+    let names;
+    while (current && !visited.has(id)) {
+      visited.add(id);
+      const files=id===s.id ? [] : [current];
+      const base=path.basename(current);
+      if (base.includes('-'+id+'_')) {
+        if (!names) {
+          names=[];
+          for (const name of ['sessions','archived_sessions']) {
+            const dir=path.join(this.root,name);
+            if (!fs.existsSync(dir)) continue;
+            for (const f of await fs.promises.readdir(dir,{recursive:name==='sessions'}))
+              if (/\.jsonl(?:\.zst)?$/.test(f)) names.push(path.join(dir,f));
+          }
+          names.sort((a,b)=>path.basename(b).localeCompare(path.basename(a)));
+        }
+        for (const f of names) {
+          if (!matches(f,id) || path.basename(f)>=base) continue;
+          if (f.endsWith('.zst') && fs.existsSync(f.slice(0,-4))) continue;
+          const file=checked(this.root,f,id);
+          if (file && file!==current) files.push(file);
+        }
+      }
+      let parent=id===s.id ? s.fork : null;
+      let boundary=id===s.id ? s.boundary : null;
+      for (const file of files) {
+        const part=await this.index(file,id);
+        parent??=part.fork;
+        boundary??=part.boundary;
+        // Match all three counters, never a parent's current price. Reject
+        // records at or beyond the fork even if a later rewrite has a match.
+        const hit=part.checkpoints.get(signature(target));
+        if (!hit || (limit!=null && hit.ordinal!=null && hit.ordinal>=limit)) continue;
+        if (hit.usd==null) return null;
+        usd+=hit.usd;
+        target=part.opening;
+        if (!target?.total) return usd;
+      }
+      if (!parent || visited.has(parent)) return null;
+      id=parent;
+      current=locate(this.root,id);
+      limit=boundary;
+    }
+    return null;
   }
-  return null;
+}
+
+const threeHours=180*60000;
+// Use the updated_at index for discovery. The per-request model, cache,
+// timestamp and quota are in the indexed rollout, not the thread totals.
+function recentThreads(root,cutoff) {
+  const {DatabaseSync}=require('node:sqlite');
+  const db=new DatabaseSync(path.join(root,'state_5.sqlite'),{readOnly:true});
+  try {
+    const active=db.prepare(`SELECT id,rollout_path FROM threads
+      WHERE updated_at >= ? ORDER BY updated_at DESC`).all(cutoff);
+    // After a long idle period the last quota snapshot may still be valid.
+    const older=db.prepare(`SELECT id,rollout_path FROM threads
+      WHERE updated_at < ? ORDER BY updated_at DESC LIMIT 8`).all(cutoff);
+    return {active,older};
+  } finally {db.close()}
+}
+
+class RecentUsage {
+  constructor(root) {
+    this.root=root;
+    this.files=new Map();
+  }
+  read(now=Date.now()) {
+    return this.pending??=this.load(now).finally(()=>{this.pending=null});
+  }
+  async load(now) {
+    const since=now-threeHours;
+    let rows;
+    try { rows=recentThreads(this.root,Math.floor(since/1000)) }
+    catch { return {recentUSD:null,remaining:null} }
+    let quota,usd=0;
+    const keep=new Map(),seen=new Set();
+    for (const [index,{id,rollout_path}] of rows.active.concat(rows.older).entries()) {
+      const active=index<rows.active.length;
+      if (!active && quota?.stamp>=since) break;
+      const file=indexedLog(this.root,id,rollout_path);
+      const st=file && fs.statSync(file,{throwIfNoEntry:false});
+      if (!st?.isFile()) {
+        if (active) usd=null;
+        continue;
+      }
+      if (!active && quota?.stamp>=st.mtimeMs) continue;
+      const compressed=file.endsWith('.zst');
+      let s=this.files.get(file);
+      if (!s || s.ino!==st.ino || s.size>st.size || (compressed && s.size!==st.size) ||
+          (s.mtime!==st.mtimeMs && (compressed || s.size===st.size))) {
+        s={id,file,ino:st.ino,offset:0,count:0,recent:[]};
+      }
+      s.since=since;
+      try {
+        if (s.offset<st.size) await scan(s,st,compressed);
+      } catch {
+        this.files.delete(file);
+        if (active) usd=null;
+        continue;
+      }
+      s.size=st.size;s.mtime=st.mtimeMs;
+      keep.set(file,s);
+      if (s.quota && s.quota.stamp<=now && (!quota || s.quota.stamp>quota.stamp)) quota=s.quota;
+      if (!active) continue;
+      s.recent=s.recent.filter(r=>r.stamp>=since);
+      for (const r of s.recent) {
+        if (r.stamp>now || seen.has(r.key)) continue;
+        seen.add(r.key);
+        usd=addCost(usd,r.usd);
+      }
+    }
+    this.files=keep;
+    return {recentUSD:usd,remaining:quota?.expires>now ? quota.remaining : null};
+  }
 }
 
 class Logs {
   constructor(root=process.env.CODEX_HOME || path.join(os.homedir(),'.codex')) {
     this.root=fs.realpathSync(root);this.cache=new Map();this.pending=new Map();
+    this.recent=new RecentUsage(this.root);
+    this.history=new HistoryCosts(this.root);
+  }
+  async panel(id) {
+    const [usage,summary]=await Promise.all([this.read(id).catch(()=>null),this.recent.read().catch(()=>null)]);
+    return {...usage,...summary};
   }
   read(id) {
     if(!uuid.test(id)) return Promise.resolve(null);
@@ -331,11 +486,18 @@ class Logs {
       s={id,file,ino:st.ino,offset:0,count:0,checkedAt:now};
     this.cache.delete(id);
     if(s.offset<st.size) await scan(s,st,compressed);
-    if(s.opening?.total && s.prefixUSD===undefined) {
-      try {s.prefixUSD=await priorCost(this.root,s)} catch {s.prefixUSD=null}
+    if (s.opening?.total && s.total) {
+      // Price inherited usage once. Later appends only change the branch cost.
+      const key=signature(s.opening);
+      if (key && (key!==s.prefixKey || (s.prefixUSD==null && now>=s.retryAfter))) {
+        s.prefixKey=key;
+        try {s.prefixUSD=await this.history.priorCost(s)} catch {s.prefixUSD=null}
+        s.retryAfter=Date.now()+60000;
+      }
+      const complete=!s.modern || s.total.total===s.opening.total+s.pricedTokens;
+      const own=s.modern ? s.threadUSD : s.legacyUSD;
+      s.total.usd=complete && key && s.prefixUSD!=null ? addCost(s.prefixUSD,own) : null;
     }
-    if(s.opening?.total && s.total && s.total.total===s.opening.total+s.pricedTokens)
-      s.total.usd=addCost(s.prefixUSD,s.threadUSD);
     s.size=st.size;s.mtime=st.mtimeMs;
     this.cache.set(id,s);
     if(this.cache.size>8) this.cache.delete(this.cache.keys().next().value);

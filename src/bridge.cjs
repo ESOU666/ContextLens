@@ -77,7 +77,7 @@ function connect(child, logs, allowed=local, onReady=()=>{}, onFailure=()=>{}){
       const url=r?.result?.value;
       if(!url || !allowed(url) || !sessions.has(sid)) return;
       let data=null;
-      try {data=await logs.read(id)} catch {}
+      try {data=await logs.panel(id)} catch {}
       if (!sessions.has(sid)) return;
       const args=JSON.stringify([id,n,data]);
       send('Runtime.evaluate',{expression:'window.__contextLens?.(...'+args+')',contextId},sid);

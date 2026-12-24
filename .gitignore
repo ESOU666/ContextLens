@@ -1,4 +1,5 @@
 .DS_Store
+.context-lens.*/
 *.app/
 dist/
 *.zip

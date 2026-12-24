@@ -17,6 +17,11 @@ fs.writeFileSync(file,`<meta charset="UTF-8"><style>body{background:#fbfbfc;font
 <div id="composer"><span id="icon" role="img" aria-label="背景信息使用率：22%"></span>GPT-6.3 Astra　高</div>
 <script>
 const el=document.querySelector('#icon');
+const nativeInterval=window.setInterval;
+window.setInterval=(fn,delay,...args)=>{
+  window.lastInterval=delay;
+  return nativeInterval(fn,delay,...args);
+};
 el.__reactFiber$test={memoizedProps:{},return:{memoizedProps:{contextUsage:{usedTokens:109248,contextWindow:486400}},
   updateQueue:{memoCache:{data:[[{value:{kind:'local',conversationId:'${id}'}},'${id}',{last:{totalTokens:109248},modelContextWindow:486400}]]}}}};
 function nativeTip(){
@@ -34,11 +39,12 @@ child.stderr.on('data',()=>{});
 const usage=(input,cached,output,reasoning)=>({input,cached,output,reasoning,total:input+output});
 const data={last:usage(108512,107520,736,216),turn:usage(634927,505212,3854,1056),total:usage(2059134,1921700,12622,3914),first:usage(103140,9728,302,64),count:6,limit:486400,stamp:Date.now()};
 for(const col of [data.last,data.turn,data.total]) col.usd=estimateUSD(col,'gpt-6.3-astra');
+data.recentUSD=5.45;data.remaining=29;
 let reads=0,success=false;
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
 const timeout=setTimeout(()=>{console.error('test timeout');child.kill();process.exitCode=1},24000);
 child.on('exit',()=>{fs.rmSync(dir,{recursive:true,force:true});clearTimeout(timeout);if(!success)process.exitCode=1});
-const send=connect(child,{read(i){reads++;return sampleIds.includes(i) ? logs.read(i) : i===id?data:null}},u=>u===url,async sid=>{
+const send=connect(child,{panel(i){reads++;return sampleIds.includes(i) ? logs.panel(i) : i===id?data:{recentUSD:0,remaining:null}}},u=>u===url,async sid=>{
   function call(method,params={}){return new Promise(resolve=>send(method,params,sid,resolve))}
   async function run(expression){const r=await call('Runtime.evaluate',{expression,returnByValue:true});return r?.result?.value}
   try{
@@ -54,29 +60,49 @@ const send=connect(child,{read(i){reads++;return sampleIds.includes(i) ? logs.re
     assert.equal(await run(`(()=>{ const t=document.createElement('div'); t.setAttribute('role','tooltip');
       t.textContent='模型切换';document.body.append(t);const v=getComputedStyle(t).opacity;t.remove();return v; })()`),'1');
     await move(x,y);await wait(1100);
+    assert.equal(await run('window.lastInterval'),1000);
     assert.equal(await run('window.initialOpacity'),'0');
     const content='document.querySelector("#context-lens-panel")?.shadowRoot.textContent';
+    async function waitForPanel(text) {
+      const deadline=Date.now()+3000;
+      let value;
+      do {
+        await wait(50);
+        value=await run(content);
+        if (value?.includes(text)) return value;
+      } while (Date.now()<deadline);
+      assert.fail('No refresh for '+text+' after '+reads+' reads: '+value);
+    }
     const actual=await run(content);
 
     console.log('reads',reads,'panel',actual?.replace(/\s+/g,' '));
     assert.ok(actual?.includes('9.4%'));
+    assert.ok(actual.includes('近三小时总消费$5.45') && !actual.includes('首请求未缓存'));
+    assert.ok(actual.includes('剩余额度 29%') && actual.includes('更新于'));
+    assert.ok(await run(`(()=>{
+      const root=document.querySelector('#context-lens-panel').shadowRoot;
+      const [a,b]=Array.from(root.querySelectorAll('footer span'),el=>el.getBoundingClientRect());
+      const h=root.querySelector('header').getBoundingClientRect();
+      return a.left===h.left && b.right===h.right && a.top===b.top;
+    })()`));
     assert.ok(actual.includes('消费$0.0362$0.6273$1.07'),actual);
     assert.ok(!actual.includes('输入已含缓存'));
     assert.equal(await run('getComputedStyle(document.querySelector("#native")).opacity'),'0');
     console.log(await run(`[innerWidth,innerHeight,document.elementFromPoint(${x},${y})?.id,JSON.stringify(document.querySelector('#context-lens-panel').getBoundingClientRect())]`));
     const snap=await call('Page.captureScreenshot',{format:'png',clip:{x:104,y:26,width:496,height:512,scale:1}});
     fs.writeFileSync('preview.png',Buffer.from(snap.data,'base64'));
-    data.count=9;await wait(950);assert.ok((await run(content)).includes('本轮请求数9'));
+    data.count=9;data.remaining=0;data.recentUSD=6.25;
+    const updated=await waitForPanel('本轮请求数9');
+    assert.ok(updated.includes('本轮请求数9') && updated.includes('剩余额度 0%') && updated.includes('近三小时总消费$6.25'));
     await run('el.__reactFiber$test.return.updateQueue.memoCache.data[0][0].value.conversationId="'+second+'"');
-    await wait(1000);
-    const missing=await run(content);
+    const missing=await waitForPanel('未找到本地用量明细');
     assert.ok(missing.includes('未找到本地用量明细') && missing.includes('109,248'));
-    assert.ok(!missing.includes('消费'));
+    assert.ok(missing.includes('近三小时总消费$0.0000') && missing.includes('剩余额度 —'));
     assert.equal(await run('getComputedStyle(document.querySelector("#native")).opacity'),'0');
     await run('el.onpointerleave=null');
     await move(10,10);
     assert.equal(await run('getComputedStyle(document.querySelector("#native")).opacity'),'0');
-    const end=reads;await wait(950);assert.equal(reads,end);
+    const end=reads;await wait(1150);assert.equal(reads,end);
     await run(`document.getElementById('native')?.remove();
       const composer=document.getElementById('composer');
       composer.setAttribute('data-codex-composer-root','');

@@ -38,7 +38,10 @@ const empty={input_tokens:0,output_tokens:0,cached_input_tokens:0,total_tokens:1
   fs.appendFileSync(f,start('r','gpt-5.4-mini')+rec(4,undefined)+legacy(4));
   d=await read();near(d.total.usd,2*a+b+c);near(d.last.usd,c);
   fs.writeFileSync(f,fork+legacy(16,empty)+legacy(20,empty)+start('a','gpt-5.4')+legacy(20,empty)+legacy(21));
-  d=await read();near(d.total.usd,b);near(d.turn.usd,b);
+  d=await read();assert.equal(d.total.usd,null);near(d.turn.usd,b);
+  const parent=path.join(dir,'rollout-00-'+other+'.jsonl');
+  fs.writeFileSync(parent,start('p','gpt-5-codex')+legacy(1)+legacy(20,empty)+legacy(21));
+  d=await read();near(d.total.usd,20*a+b);near(d.turn.usd,b);
   fs.writeFileSync(f,start('a','gpt-5.4')+legacy(1)+legacy(3,empty));
   d=await read();near(d.total.usd,3*b);assert.equal(d.last.usd,undefined);assert.equal(d.count,null);
   fs.writeFileSync(f,rec(1,'gpt-5-codex')+rec(2,'gpt-5.4')+rec(3,'gpt-5.5'));
@@ -48,7 +51,9 @@ const empty={input_tokens:0,output_tokens:0,cached_input_tokens:0,total_tokens:1
   fs.writeFileSync(newer,zstdCompressSync(rec(7,'gpt-5.4-mini')));
   assert.equal((await read()).total.usd,null);
   fs.unlinkSync(newer);fs.writeFileSync(f,fork+rec(11,'gpt-5.4'));
-  d=await read();near(d.total.usd,b);
+  d=await read();assert.equal(d.total.usd,null);near(d.last.usd,b);
+  fs.writeFileSync(parent,start('p','gpt-5-codex')+legacy(1)+legacy(10,empty)+legacy(11));
+  d=await read();near(d.total.usd,10*a+b);
   console.log('archived prices, duplicate snapshots, switched models, split files and forks passed');
  }finally{fs.rmSync(root,{recursive:true})}
 })().catch(e=>{console.error(e);process.exitCode=1});
