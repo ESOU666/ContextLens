@@ -27,7 +27,7 @@ const {DatabaseSync}=require('node:sqlite');
     fs.mkdirSync(dir,{recursive:true});fs.mkdirSync(arc);
     const compact=record(now-hour,a,'compaction','gpt-6.3-astra');
     fs.writeFileSync(active,record(now-3*hour-1,a,'old')+record(now-3*hour,a,'edge')+
-      compact+row(now-hour,'compacted',{compaction_response_id:'compaction'})+quota(now-1000,71));
+      compact+row(now-hour,'compacted',{compaction_response_id:'compaction'})+quota(now-1000,36));
     fs.appendFileSync(active,compact+record(now-3,a,'next')+quota(now-500,99,'other-model'));
     // Unindexed segments must not contribute either price or quota.
     fs.writeFileSync(copy,compact+record(now-3,a,'unindexed')+quota(now,99));
@@ -37,12 +37,12 @@ const {DatabaseSync}=require('node:sqlite');
     index.run(a,active,now/1000);
     index.run(b,archived.slice(0,-4),now/1000-10801);
     const recent=new Logs(root).recent;
-    assert.deepEqual(await recent.read(now),{recentUSD:7.6,remaining:29});
+    assert.deepEqual(await recent.read(now),{recentUSD:7.6,remaining:64});
     index.run(b,archived.slice(0,-4),now/1000-10800);
     const first=recent.read(now);
     assert.equal(first,recent.read(now));
-    assert.deepEqual(await first,{recentUSD:9.6,remaining:29});
-    assert.deepEqual(await recent.read(now+1),{recentUSD:7.6,remaining:29});
+    assert.deepEqual(await first,{recentUSD:9.6,remaining:64});
+    assert.deepEqual(await recent.read(now+1),{recentUSD:7.6,remaining:64});
     fs.appendFileSync(active,quota(now+2,100)+record(now+2,a,'extra'));
     assert.deepEqual(await recent.read(now+2),{recentUSD:9.6,remaining:0});
     assert.equal((await recent.read(now+hour)).remaining,null);

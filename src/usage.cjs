@@ -85,6 +85,20 @@ function indexedLog(root,id,file) {
     if (fs.existsSync(candidate)) return checked(root,candidate,id);
   }
 }
+
+// For child threads keep only their own request deltas. Their cumulative
+// counters can include a copy of the context from the spawning thread.
+function recordUsage(s,stamp,key,usage,count=1) {
+  if (!s.recent) return;
+  if (s.agent) {
+    s.recent.push({stamp,key,usd:usage.usd,usage,count,root:s.rootTurn,turn:s.turnId});
+  } else if (stamp>=s.since) s.recent.push({stamp,key,usd:usage.usd});
+}
+
+function checkpoint(s,total,usd,ordinal,stamp,response) {
+  if (s.checkpoints && total.cached!=null)
+    s.checkpoints.set(signature(total),{usd,ordinal,stamp,response,root:s.rootTurn??s.turnId});
+}
 function locate(root,id) {
   const dbPath=path.join(root,'state_5.sqlite');
   if (fs.existsSync(dbPath)) {
@@ -146,24 +160,27 @@ function legacyUsage(s,info,stamp,ordinal) {
     (previous || (input===last.input && output===last.output && cached===last.cached));
   const delta=complete ? {input,output,cached} : null;
   const usd=estimateUSD(delta,model,tier);
-  if (s.recent && stamp>=s.since && (delta || last.input || last.output))
-    s.recent.push({stamp,usd,key:s.id+'/'+stamp+'/'+signature(total)});
+  const exact=last.input===input && last.output===output && last.cached===cached;
+  const reasoning=total.reasoning==null || (previous && previous.reasoning==null)
+    ? null : total.reasoning-(previous?.reasoning??0);
+  if (s.recent && (delta || last.input || last.output)) {
+    const usage=delta ? {...delta,reasoning:number(reasoning),total:input+output,usd} : {...last,usd:null};
+    recordUsage(s,stamp,s.id+'/'+stamp+'/'+signature(total),usage,exact?1:null);
+  }
   s.legacyUSD=addCost(s.legacyUSD,usd);
   if (s.legacyUSD!=null) {
     total.usd=s.opening?.total ? null : s.legacyUSD;
-    s.checkpoints?.set(signature(total),{usd:s.legacyUSD,ordinal});
+    checkpoint(s,total,s.legacyUSD,ordinal,stamp);
   }
   if (!s.turnId || !delta) return;
   const prior=s.turn;
-  const reasoning=total.reasoning==null || (previous && previous.reasoning==null)
-    ? null : total.reasoning-(previous?.reasoning??0);
   s.turn={input:(prior?.input??0)+input,cached:(prior?.cached??0)+cached,
     output:(prior?.output??0)+output,total:(prior?.total??0)+input+output,
     reasoning:reasoning==null || reasoning<0 || (prior && prior.reasoning==null)
       ? null : (prior?.reasoning??0)+reasoning,
     usd:addCost(prior?.usd,usd)};
   // Exact request counts cannot be recovered from a merged increment.
-  if (last.input!==input || last.output!==output || last.cached!==cached) {
+  if (!exact) {
     s.count=null; if(!prior) s.first=null;
   } else if (s.count!=null) {
     s.first??=last; s.count++;
@@ -187,9 +204,11 @@ function consume(s, line) {
   if (/^\{[^{}]*"type"\s*:\s*"session_meta"/.test(head)) {
     const meta=line.subarray(0,2048).toString().split('"base_instructions"')[0];
     if (meta.match(/"id"\s*:\s*"([^"]+)"/)?.[1]===s.id) {
+      if (/"parent_thread_id"\s*:\s*"[a-f0-9-]{36}"/i.test(meta)) s.agent=true;
       const parent=meta.match(/"forked_from_id"\s*:\s*"([a-f0-9-]{36})"/i)?.[1];
       if (parent && uuid.test(parent)) {
         s.fork=parent;
+        s.forkStamp=Date.parse(meta.match(/"timestamp"\s*:\s*"([^"]+)"/)?.[1]);
         s.boundary=number(Number(meta.match(/"forked_from_ordinal_exclusive"\s*:\s*(\d+)/)?.[1]));
       }
     }
@@ -205,6 +224,8 @@ function consume(s, line) {
     s.contextModel=p.model;
     s.contextTier=p.service_tier;
     s.contextTurn=p.turn_id;
+    s.contextRoot=p.root_turn_id??p.parent_turn_id;
+    if (s.turnId===p.turn_id && s.contextRoot) s.rootTurn=s.contextRoot;
     return;
   }
   if (row.type==='event_msg') {
@@ -214,6 +235,7 @@ function consume(s, line) {
     }
     if (p.type==='task_started' && p.turn_id && s.turnId!==p.turn_id) {
       s.turnId=p.turn_id; s.turn=null; s.first=null; s.count=0; s.pending=true;
+      s.rootTurn=p.root_turn_id??p.parent_turn_id??(s.contextTurn===p.turn_id?s.contextRoot:null);
       if (s.contextTurn!==p.turn_id) s.contextModel=s.contextTier=undefined;
       s.limit=number(p.model_context_window) ?? s.limit;
     }
@@ -247,6 +269,8 @@ function consume(s, line) {
       s.threadUSD=s.legacyUSD;
     } else s.opening=baseline;
   }
+  if (s.turnId!==p.turn_id) s.rootTurn=s.contextTurn===p.turn_id?s.contextRoot:null;
+  s.rootTurn=p.root_turn_id??p.parent_turn_id??s.rootTurn;
   if (!s.modern || p.turn_id!==s.turnId) {s.turnId=p.turn_id;s.count=0;s.first=null}
   s.modern=true; s.pending=false;
   // Price each request before summing, even when the model or speed changes.
@@ -257,16 +281,16 @@ function consume(s, line) {
   s.threadUSD=addCost(s.threadUSD, last.usd);
   s.first ??= last; s.count++; s.last=last; s.turn=metrics(p.turn_token_usage);
   s.total=metrics(p.thread_token_usage); s.stamp=Date.parse(row.timestamp);
-  if (s.recent && s.stamp>=s.since)
-    s.recent.push({stamp:s.stamp,usd:last.usd,key:p.response_id || s.id+'/'+s.stamp+'/'+signature(s.total)});
+  if (s.recent)
+    recordUsage(s,s.stamp,p.response_id || s.id+'/'+s.stamp+'/'+signature(s.total),last);
   s.requestSum=s.count===1 ? last.total : s.requestSum+last.total;
   if (s.turn) s.turn.usd=s.turn.total===s.requestSum ? s.turnUSD : null;
   // Never label the price of one surviving segment as the cost of the whole chat.
   s.pricedTokens=(s.pricedTokens??0)+last.total;
   if (s.total) {
     s.total.usd=s.total.total===s.pricedTokens ? s.threadUSD : null;
-    if (s.checkpoints && s.total.cached!=null && s.total.total===s.pricedTokens+(s.opening?.total??0))
-      s.checkpoints.set(signature(s.total),{usd:s.threadUSD,ordinal:row.ordinal});
+    if (s.total.total===s.pricedTokens+(s.opening?.total??0))
+      checkpoint(s,s.total,s.threadUSD,row.ordinal,s.stamp,p.response_id);
   }
 }
 
@@ -317,8 +341,8 @@ class HistoryCosts {
     }
     const part={file,id,count:0,offset:0,checkpoints:new Map()};
     const value=scan(part,st,file.endsWith('.zst')).then(()=>{
-      const {fork,boundary,opening,checkpoints}=part;
-      return {fork,boundary,opening,checkpoints};
+      const {fork,forkStamp,boundary,opening,checkpoints}=part;
+      return {fork,forkStamp,boundary,opening,checkpoints};
     });
     this.parts.set(file,{ino:st.ino,size:st.size,mtime:st.mtimeMs,value});
     if (this.parts.size>32) this.parts.delete(this.parts.keys().next().value);
@@ -330,6 +354,9 @@ class HistoryCosts {
   }
   async priorCost(s) {
     let target=s.opening,usd=0,id=s.id,current=s.file,limit=null;
+    let until=Infinity;
+    const inherited=new Map(),responses=new Set();
+    s.inherited=s.historyResponses=undefined;
     const visited=new Set();
     // A resumed chat can have older segments with a discarded tail. List
     // candidate names once per lookup, only if a split segment is involved.
@@ -356,25 +383,47 @@ class HistoryCosts {
           if (file && file!==current) files.push(file);
         }
       }
-      let parent=id===s.id ? s.fork : null;
+      let parent=id===s.id && !s.agent ? s.fork : null;
       let boundary=id===s.id ? s.boundary : null;
+      let forkStamp=id===s.id ? s.forkStamp : null;
       for (const file of files) {
         const part=await this.index(file,id);
-        parent??=part.fork;
+        if (!s.agent) parent??=part.fork;
         boundary??=part.boundary;
+        // Resuming a fork may produce a fresh metadata header. Preserve
+        // the original split time when an older segment is available.
+        if (Number.isFinite(part.forkStamp) && (!Number.isFinite(forkStamp) || part.forkStamp<forkStamp))
+          forkStamp=part.forkStamp;
         // Match all three counters, never a parent's current price. Reject
         // records at or beyond the fork even if a later rewrite has a match.
         const hit=part.checkpoints.get(signature(target));
         if (!hit || (limit!=null && hit.ordinal!=null && hit.ordinal>=limit)) continue;
         if (hit.usd==null) return null;
+        // Only inherit agent work belonging to turns actually kept at the
+        // fork. Remember parent response IDs to suppress replayed usage.
+        for (const entry of part.checkpoints.values()) {
+          if (entry.response) responses.add(entry.response);
+          if (id!==s.id && entry.root) {
+            if (!inherited.has(id)) inherited.set(id,{
+              until:Number.isFinite(until)?until:hit.stamp,turns:new Set()
+            });
+            inherited.get(id).turns.add(entry.root);
+          }
+          if (entry===hit) break;
+        }
         usd+=hit.usd;
         target=part.opening;
-        if (!target?.total) return usd;
+        if (!target?.total) {
+          s.inherited=inherited;
+          s.historyResponses=responses;
+          return usd;
+        }
       }
       if (!parent || visited.has(parent)) return null;
       id=parent;
       current=locate(this.root,id);
       limit=boundary;
+      if (Number.isFinite(forkStamp)) until=Math.min(until,forkStamp);
     }
     return null;
   }
@@ -396,10 +445,73 @@ function recentThreads(root,cutoff) {
   } finally {db.close()}
 }
 
-class RecentUsage {
+// Recent usage and the agent tree share one incremental reader per file.
+// No timers or filesystem watchers: work is driven solely by panel requests.
+class IndexedFiles {
   constructor(root) {
     this.root=root;
     this.files=new Map();
+    this.pending=new Map();
+    this.version=0;
+    this.activeCount=0;
+    this.agentCount=0;
+  }
+  async read(row,now,agent=false) {
+    const key=row.rollout_path;
+    const job=this.pending.get(key);
+    if (job) {
+      const state=await job;
+      if (!agent || state?.agent) return state;
+    }
+    const task=this.load(row,now,agent).finally(()=>this.pending.delete(key));
+    this.pending.set(key,task);
+    return task;
+  }
+  async load({id,rollout_path},now,agent) {
+    let s=this.files.get(rollout_path);
+    this.files.delete(rollout_path);
+    if (s?.id!==id || (agent && !s.agent)) s=null;
+    const fresh=s && now>=s.checked && now-s.checked<10000;
+    if (fresh && s.file.endsWith('.zst') && now-s.mtime>60000) {
+      this.files.set(rollout_path,s);
+      return s;
+    }
+    let file=fresh?s.file:indexedLog(this.root,id,rollout_path);
+    if (!file) return null;
+    let st=fs.statSync(file,{throwIfNoEntry:false});
+    if (!st && fresh) {
+      file=indexedLog(this.root,id,rollout_path);
+      st=file && fs.statSync(file,{throwIfNoEntry:false});
+    }
+    if (!st?.isFile()) return null;
+    const compressed=file.endsWith('.zst');
+    if (s?.file!==file || s.ino!==st.ino || s.size>st.size ||
+        (compressed && s.size!==st.size) ||
+        (s.mtime!==st.mtimeMs && (compressed || s.size===st.size))) {
+      s={id,file,ino:st.ino,offset:0,count:0,recent:[],agent,checked:now};
+    }
+    if (!fresh) s.checked=now;
+    s.since=now-threeHours;
+    if (s.offset<st.size) await scan(s,st,compressed);
+    if (s.size!==st.size || s.mtime!==st.mtimeMs) s.version=++this.version;
+    s.size=st.size;s.mtime=st.mtimeMs;
+    // Compressed files are rebuilt from zero when changed. Their response
+    // IDs are already in the request list, so no extra dedup set is needed.
+    if (compressed) s.seen=undefined;
+    if (!s.agent) s.recent=s.recent.filter(r=>r.stamp>=s.since);
+    this.files.set(rollout_path,s);
+    // A fixed cap below the size of a single tree evicts every entry on
+    // every refresh. Keep the working set plus a small margin for switches.
+    const capacity=this.agentCount+this.activeCount+64;
+    while (this.files.size>capacity) this.files.delete(this.files.keys().next().value);
+    return s;
+  }
+}
+
+class RecentUsage {
+  constructor(root,files) {
+    this.root=root;
+    this.files=files;
   }
   read(now=Date.now()) {
     return this.pending??=this.load(now).finally(()=>{this.pending=null});
@@ -409,52 +521,125 @@ class RecentUsage {
     let rows;
     try { rows=recentThreads(this.root,Math.floor(since/1000)) }
     catch { return {recentUSD:null,remaining:null} }
+    this.files.activeCount=rows.active.length;
     let quota,usd=0;
-    const keep=new Map(),seen=new Set();
-    for (const [index,{id,rollout_path}] of rows.active.concat(rows.older).entries()) {
+    const seen=new Set();
+    for (const [index,row] of rows.active.concat(rows.older).entries()) {
       const active=index<rows.active.length;
       if (!active && quota?.stamp>=since) break;
-      const file=indexedLog(this.root,id,rollout_path);
-      const st=file && fs.statSync(file,{throwIfNoEntry:false});
-      if (!st?.isFile()) {
+      const s=await this.files.read(row,now).catch(()=>null);
+      if (!s) {
         if (active) usd=null;
         continue;
       }
-      if (!active && quota?.stamp>=st.mtimeMs) continue;
-      const compressed=file.endsWith('.zst');
-      let s=this.files.get(file);
-      if (!s || s.ino!==st.ino || s.size>st.size || (compressed && s.size!==st.size) ||
-          (s.mtime!==st.mtimeMs && (compressed || s.size===st.size))) {
-        s={id,file,ino:st.ino,offset:0,count:0,recent:[]};
-      }
-      s.since=since;
-      try {
-        if (s.offset<st.size) await scan(s,st,compressed);
-      } catch {
-        this.files.delete(file);
-        if (active) usd=null;
-        continue;
-      }
-      s.size=st.size;s.mtime=st.mtimeMs;
-      keep.set(file,s);
       if (s.quota && s.quota.stamp<=now && (!quota || s.quota.stamp>quota.stamp)) quota=s.quota;
       if (!active) continue;
-      s.recent=s.recent.filter(r=>r.stamp>=since);
       for (const r of s.recent) {
-        if (r.stamp>now || seen.has(r.key)) continue;
+        if (!(r.stamp>=since && r.stamp<=now) || seen.has(r.key)) continue;
         seen.add(r.key);
         usd=addCost(usd,r.usd);
       }
     }
-    this.files=keep;
     return {recentUSD:usd,remaining:quota?.expires>now ? quota.remaining : null};
   }
+}
+
+// Follow only spawn relationships, including archived and nested agents.
+// UNION also terminates on cycles. Forks and side chats are not spawn edges.
+function descendants(root,owners) {
+  const dbPath=path.join(root,'state_5.sqlite');
+  if (!fs.existsSync(dbPath)) return [];
+  const {DatabaseSync}=require('node:sqlite');
+  const db=new DatabaseSync(dbPath,{readOnly:true});
+  try {
+    return db.prepare(`WITH RECURSIVE tree(owner,id) AS (
+      SELECT value,value FROM json_each(?)
+      UNION
+      SELECT tree.owner,e.child_thread_id FROM tree
+        JOIN thread_spawn_edges e ON e.parent_thread_id=tree.id
+    )
+    SELECT tree.owner,tree.id,t.rollout_path,t.updated_at FROM tree
+      LEFT JOIN threads t ON t.id=tree.id WHERE tree.id<>tree.owner`).all(JSON.stringify(owners));
+  } finally {db.close()}
+}
+
+function plus(a,b) {
+  const out={};
+  for (const k of ['input','cached','output','reasoning','total','usd'])
+    out[k]=a?.[k]==null || b[k]==null ? null : a[k]+b[k];
+  return out;
+}
+
+function mergeAgents(s,base,entries) {
+  const seen=new Set(),parents=new Map();
+  // New clients provide root_turn_id directly. Some logs reference an
+  // intermediate agent turn instead, including when an agent gets reused.
+  for (const {state} of entries) {
+    for (const r of state?.recent??[])
+      if (r.turn && r.root && r.root!==r.turn) parents.set(r.turn,r.root);
+  }
+  const current=s.rootTurn??s.turnId;
+  let {total,turn,count,stamp,pending}=base;
+  let incomplete=false;
+  for (const {owner,state} of entries) {
+    const inherited=s.inherited?.get(owner);
+    if (!state) {if (!inherited) incomplete=true;continue}
+    for (const r of state.recent) {
+      if (seen.has(r.key) || s.seen?.has(r.key) || s.historyResponses?.has(r.key)) continue;
+      let root=r.root;
+      for (let i=0;parents.has(root) && i<parents.size;i++) root=parents.get(root);
+      if (inherited && (!inherited.turns.has(root) ||
+          (Number.isFinite(inherited.until) && !(r.stamp<=inherited.until)))) continue;
+      seen.add(r.key);
+      if (total) total=plus(total,r.usage);
+      if (Number.isFinite(r.stamp) && (!Number.isFinite(stamp) || r.stamp>stamp)) stamp=r.stamp;
+      if (!inherited && current && root===current) {
+        turn=turn ? plus(turn,r.usage) : {...r.usage};
+        count=count==null || r.count==null ? null : count+r.count;
+        pending=false;
+      }
+    }
+  }
+  if (incomplete && total) total={...total,usd:null};
+  return {...base,total,turn,count,stamp,pending};
+}
+
+async function withAgents(s,base,files) {
+  const owners=new Set([s.id,...(s.inherited?.keys()??[])]);
+  let rows;
+  try {rows=descendants(files.root,[...owners])} catch {return base}
+  files.agentCount=rows.length;
+  if (!rows.length) return base;
+  const entries=[],now=Date.now(),prev=s.agents;
+  let changed=!prev || prev.baseTotal!==s.total || prev.baseTurn!==s.turn ||
+    prev.turnId!==s.turnId || prev.root!==s.rootTurn || prev.inherited!==s.inherited || prev.price!==s.total?.usd;
+  // Historical trees can contain hundreds of archived files. Reuse the
+  // merged result while their indexed paths and timestamps are unchanged.
+  // Live agents bypass this fast path even between SQLite updates.
+  if (!changed && now<prev.recheck && rows.length===prev.versions.length && rows.every((r,i)=>{
+    const old=prev.versions[i];
+    return old.version!=null && r.updated_at>0 && r.updated_at*1000<now-threeHours &&
+      r.owner===old.owner && r.id===old.id && r.rollout_path===old.file && r.updated_at===old.updated;
+  })) return prev.result;
+  for (const row of rows) {
+    if (owners.has(row.id)) continue;
+    const state=await files.read(row,now,true).catch(()=>null);
+    const old=prev?.versions[entries.length];
+    if (!old || old.owner!==row.owner || old.id!==row.id || old.version!==state?.version) changed=true;
+    entries.push({owner:row.owner,id:row.id,state,file:row.rollout_path,updated:row.updated_at});
+  }
+  const result=!changed && entries.length===prev.versions.length ? prev.result : mergeAgents(s,base,entries);
+  const versions=entries.map(({owner,id,state,file,updated})=>({owner,id,file,updated,version:state?.version}));
+  s.agents={recheck:now+60000,baseTotal:s.total,baseTurn:s.turn,turnId:s.turnId,root:s.rootTurn,
+    inherited:s.inherited,price:s.total?.usd,versions,result};
+  return result;
 }
 
 class Logs {
   constructor(root=process.env.CODEX_HOME || path.join(os.homedir(),'.codex')) {
     this.root=fs.realpathSync(root);this.cache=new Map();this.pending=new Map();
-    this.recent=new RecentUsage(this.root);
+    this.files=new IndexedFiles(this.root);
+    this.recent=new RecentUsage(this.root,this.files);
     this.history=new HistoryCosts(this.root);
   }
   async panel(id) {
@@ -503,7 +688,7 @@ class Logs {
     if(this.cache.size>8) this.cache.delete(this.cache.keys().next().value);
     if(!s.last) return null;
     const {last,turn,total,first,count,limit,stamp,pending}=s;
-    return {last,turn,total,first,count,limit,stamp,pending};
+    return withAgents(s,{last,turn,total,first,count,limit,stamp,pending},this.files);
   }
 }
 module.exports={Logs,uuid,metrics,estimateUSD};

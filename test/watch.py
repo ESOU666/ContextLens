@@ -33,7 +33,14 @@ int main(int argc, char **argv) {
     NSString *name=launch ? ((argc>1 && !strcmp(argv[1],"--auto")) ? @"auto" : @"wrong") : @"host";
     [@"started" writeToFile:[dir stringByAppendingPathComponent:name] atomically:YES encoding:NSUTF8StringEncoding error:NULL];
     if (launch) return 0;
-    int lifetime=argc>1 && !strcmp(argv[1],"--short") ? 2 : 12;
+    int lifetime=argc>1 && !strcmp(argv[1],"--short") ? 2 : 21;
+    if ([[NSFileManager defaultManager] fileExistsAtPath:[dir stringByAppendingPathComponent:@"drop"]]) {
+        [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationWillTerminateNotification
+           object:app queue:nil usingBlock:^(NSNotification *n) {
+            NSString *p=[dir stringByAppendingPathComponent:@"TestLauncher.app/Contents/Resources/usage.cjs"];
+            [NSFileManager.defaultManager moveItemAtPath:p toPath:[dir stringByAppendingPathComponent:@"missing"] error:NULL];
+        }];
+    }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,lifetime*NSEC_PER_SEC),dispatch_get_main_queue(),^{[app terminate:nil];});
     [app run];
   }
@@ -56,22 +63,98 @@ int main(int argc, char **argv) {
         run('codesign','--force','-s','-',bundle)
     run('clang','-fobjc-arc','-framework','Cocoa','-DLENS_WATCH_TEST','-I',d,
         Path(__file__).resolve().parent.parent/'src/watch.m','-o',d/'watch')
-    watcher=subprocess.Popen([d/'watch'])
-    try:
+    resource=lens/'Contents/Resources/usage.cjs'
+    node='/Applications/ChatGPT.app/Contents/Resources/node'
+    bridge='const p=require("child_process").spawn(process.argv[1],["--short"]);p.on("exit",()=>{});'
+    def start():
+        proc=subprocess.Popen([d/'watch'])
         time.sleep(.6)
-        assert watcher.poll() is None
-        bridge='const p=require("child_process").spawn(process.argv[1],["--short"]);p.on("exit",()=>{});'
-        run('/Applications/ChatGPT.app/Contents/Resources/node','-e',bridge,host/'Contents/MacOS/ContextLens')
-        assert (d/'host').exists() and not (d/'auto').exists()
-        (d/'host').unlink()
-        time.sleep(.5)
-        assert not (d/'auto').exists()
-        print('Node-managed launch and normal user exit left alone')
-        run('open','-g',host)
+        assert proc.poll() is None
+        return proc
+    def stop(proc):
+        proc.terminate()
+        proc.wait()
+    def clear():
+        for name in ('host','auto','drop'):
+            (d/name).unlink(missing_ok=True)
+    def native():
+        run('open','-g','-n',host)
         wait_for(d/'host')
+    def verify():
         wait_for(d/'auto')
-        assert watcher.poll() is None
-        print('New launch -> normal quit -> launcher --auto OK')
+        assert watcher.poll() is None and not (d/'wrong').exists()
+        time.sleep(.35)
+        clear()
+    watcher=start()
+    try:
+        run(node,'-e',bridge,host/'Contents/MacOS/ContextLens')
+        assert (d/'host').exists() and not (d/'auto').exists()
+        clear()
+        print('Node-managed launch and normal exit left alone',flush=True)
+        # Simulate rapid replacement with temporarily missing resources.
+        resource.rename(d/'missing')
+        native()
+        time.sleep(.7)
+        assert not (d/'auto').exists()
+        (d/'missing').rename(resource)
+        verify()
+        print('Delayed bundle readiness recovered',flush=True)
+
+        old=subprocess.Popen([node,'-e',bridge,host/'Contents/MacOS/ContextLens'])
+        wait_for(d/'host')
+        clear()
+        native()
+        time.sleep(.7)
+        assert old.poll() is None and not (d/'auto').exists()
+        assert old.wait(timeout=5)==0
+        verify()
+        print('Overlapping old and new hosts recovered',flush=True)
+
+        # A third restart within 30 s must be suppressed.
+        run(host/'Contents/MacOS/ContextLens','--short')
+        time.sleep(.4)
+        assert not (d/'auto').exists()
+        clear()
+        print('Restart limit respected',flush=True)
     finally:
-        watcher.terminate()
-        watcher.wait()
+        stop(watcher)
+
+    existing=subprocess.Popen([host/'Contents/MacOS/ContextLens','--short'])
+    wait_for(d/'host')
+    watcher=start()
+    try:
+        assert existing.wait(timeout=5)==0
+        time.sleep(.4)
+        assert not (d/'auto').exists()
+        clear()
+        print('Existing app left alone when watcher starts',flush=True)
+
+        # After the requested quit, the launcher may be unavailable briefly.
+        (d/'drop').touch()
+        native()
+        wait_for(d/'missing')
+        time.sleep(.65)
+        assert not (d/'auto').exists()
+        (d/'missing').rename(resource)
+        verify()
+        print('Launcher became ready after host exit',flush=True)
+
+        # Expiration must protect a process even after readiness returns.
+        resource.rename(d/'missing')
+        with subprocess.Popen([host/'Contents/MacOS/ContextLens']) as slow:
+            wait_for(d/'host')
+            time.sleep(16)
+            (d/'missing').rename(resource)
+            time.sleep(1.5)
+            assert slow.poll() is None and not (d/'auto').exists()
+            assert slow.wait(timeout=6)==0
+        time.sleep(.4)
+        assert not (d/'auto').exists()
+        clear()
+        print('Expired attempts and normal exit do not relaunch',flush=True)
+
+        native()
+        verify()
+        print('Next normal launch still works',flush=True)
+    finally:
+        stop(watcher)

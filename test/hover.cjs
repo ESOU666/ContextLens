@@ -14,7 +14,7 @@ const second='01988888-0000-7000-a000-222222222222';
 fs.writeFileSync(file,`<meta charset="UTF-8"><style>body{background:#fbfbfc;font:14px system-ui;color:#202124}#composer{position:absolute;left:51px;top:461px;width:418px;padding:17px 20px;text-align:right;border-radius:20px;background:white;border:1px solid #0002;box-shadow:0 3px 9px #0001}
 #icon{display:inline-block;width:12px;height:12px;margin-right:10px;border-radius:50%;border:3px solid #ddd;border-top-color:#757879;vertical-align:middle}
 #native{background:black;color:white;position:absolute;left:220px;top:415px;padding:10px;border-radius:10px}</style>
-<div id="composer"><span id="icon" role="img" aria-label="背景信息使用率：22%"></span>GPT-6.3 Astra　高</div>
+<div id="composer"><span id="icon" role="img" aria-label="背景信息使用率：25%"></span>GPT-6.3 Astra　高</div>
 <script>
 const el=document.querySelector('#icon');
 const nativeInterval=window.setInterval;
@@ -22,12 +22,12 @@ window.setInterval=(fn,delay,...args)=>{
   window.lastInterval=delay;
   return nativeInterval(fn,delay,...args);
 };
-el.__reactFiber$test={memoizedProps:{},return:{memoizedProps:{contextUsage:{usedTokens:109248,contextWindow:486400}},
-  updateQueue:{memoCache:{data:[[{value:{kind:'local',conversationId:'${id}'}},'${id}',{last:{totalTokens:109248},modelContextWindow:486400}]]}}}};
+el.__reactFiber$test={memoizedProps:{},return:{memoizedProps:{contextUsage:{usedTokens:121600,contextWindow:486400}},
+  updateQueue:{memoCache:{data:[[{value:{kind:'local',conversationId:'${id}'}},'${id}',{last:{totalTokens:121600},modelContextWindow:486400}]]}}}};
 function nativeTip(){
   const t=document.createElement('div');
   t.id='native';t.setAttribute('data-radix-popper-content-wrapper','');
-  t.innerHTML='<div class="Tooltip-QFtnx6" data-side="top" data-state="delayed-open"><div class="flex w-38 flex-col gap-0.5 text-center">背景信息窗口：22% 已用</div></div>';
+  t.innerHTML='<div class="Tooltip-QFtnx6" data-side="top" data-state="delayed-open"><div class="flex w-38 flex-col gap-0.5 text-center">背景信息窗口：25% 已用</div></div>';
   document.body.append(t);
   window.initialOpacity=getComputedStyle(t).opacity;
 }
@@ -37,9 +37,12 @@ el.onpointerleave=()=>document.querySelector('#native')?.remove();
 const child=spawn('/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',['--user-data-dir='+dir,'--no-first-run','--no-default-browser-check','--disable-background-networking','--headless=new','--window-size=700,740','--force-device-scale-factor=2','--remote-debugging-pipe',url],{stdio:['ignore','ignore','pipe','pipe','pipe']});
 child.stderr.on('data',()=>{});
 const usage=(input,cached,output,reasoning)=>({input,cached,output,reasoning,total:input+output});
-const data={last:usage(108512,107520,736,216),turn:usage(634927,505212,3854,1056),total:usage(2059134,1921700,12622,3914),first:usage(103140,9728,302,64),count:6,limit:486400,stamp:Date.now()};
+// Fixed synthetic metrics and local display time for the public preview.
+const data={last:usage(120800,118000,800,320),turn:usage(800000,700000,5000,2000),
+  total:usage(3500000,3100000,24000,8000),first:usage(96000,84000,400,120),
+  count:8,limit:486400,stamp:new Date(2020,0,1,12,34,56).getTime()};
 for(const col of [data.last,data.turn,data.total]) col.usd=estimateUSD(col,'gpt-6.3-astra');
-data.recentUSD=5.45;data.remaining=29;
+data.recentUSD=3.75;data.remaining=64;
 let reads=0,success=false;
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
 const timeout=setTimeout(()=>{console.error('test timeout');child.kill();process.exitCode=1},24000);
@@ -76,16 +79,16 @@ const send=connect(child,{panel(i){reads++;return sampleIds.includes(i) ? logs.p
     const actual=await run(content);
 
     console.log('reads',reads,'panel',actual?.replace(/\s+/g,' '));
-    assert.ok(actual?.includes('9.4%'));
-    assert.ok(actual.includes('近三小时总消费$5.45') && !actual.includes('首请求未缓存'));
-    assert.ok(actual.includes('剩余额度 29%') && actual.includes('更新于'));
+    assert.ok(actual?.includes('87.5%'));
+    assert.ok(actual.includes('近三小时总消费$3.75') && !actual.includes('首请求未缓存'));
+    assert.ok(actual.includes('剩余额度 64%') && actual.includes('更新于'));
     assert.ok(await run(`(()=>{
       const root=document.querySelector('#context-lens-panel').shadowRoot;
       const [a,b]=Array.from(root.querySelectorAll('footer span'),el=>el.getBoundingClientRect());
       const h=root.querySelector('header').getBoundingClientRect();
       return a.left===h.left && b.right===h.right && a.top===b.top;
     })()`));
-    assert.ok(actual.includes('消费$0.0362$0.6273$1.07'),actual);
+    assert.ok(actual.includes('消费$0.0457$0.5760$2.43'),actual);
     assert.ok(!actual.includes('输入已含缓存'));
     assert.equal(await run('getComputedStyle(document.querySelector("#native")).opacity'),'0');
     console.log(await run(`[innerWidth,innerHeight,document.elementFromPoint(${x},${y})?.id,JSON.stringify(document.querySelector('#context-lens-panel').getBoundingClientRect())]`));
@@ -96,7 +99,7 @@ const send=connect(child,{panel(i){reads++;return sampleIds.includes(i) ? logs.p
     assert.ok(updated.includes('本轮请求数9') && updated.includes('剩余额度 0%') && updated.includes('近三小时总消费$6.25'));
     await run('el.__reactFiber$test.return.updateQueue.memoCache.data[0][0].value.conversationId="'+second+'"');
     const missing=await waitForPanel('未找到本地用量明细');
-    assert.ok(missing.includes('未找到本地用量明细') && missing.includes('109,248'));
+    assert.ok(missing.includes('未找到本地用量明细') && missing.includes('121,600'));
     assert.ok(missing.includes('近三小时总消费$0.0000') && missing.includes('剩余额度 —'));
     assert.equal(await run('getComputedStyle(document.querySelector("#native")).opacity'),'0');
     await run('el.onpointerleave=null');
