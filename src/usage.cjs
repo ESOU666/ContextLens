@@ -15,7 +15,7 @@ const sol = [2, 0.10, 10];
 // https://developers.openai.com/api/docs/models/<model-id>
 const gpt5 = [1.25, 0.125, 10], gpt5mini = [0.25, 0.025, 2], gpt52 = [1.75, 0.175, 14];
 const prices = new Map(Object.entries({
-  '6.3-astra': sol.map(rate => rate * 1.8), // user override
+  '6.3-astra': sol.map(rate => rate * 1.75), // user override
   '6.2-sol': sol, '6.2-sol-work': sol, '6.2-astra': [8, 0.40, 40],
   '6.1-sol': sol, '6.1-terra': [1, 0.05, 5],
   '6-astra': [10, 1, 50], '6-sol': [2, 0.2, 10], '6-luna': [0.1, 0.01, 0.5],

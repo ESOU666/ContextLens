@@ -5,8 +5,8 @@
 <key>CFBundleIdentifier</key><string>app.contextlens.launcher</string>
 <key>CFBundleName</key><string>Context Lens</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>1.7</string>
-<key>CFBundleVersion</key><string>12</string>
+<key>CFBundleShortVersionString</key><string>1.7.1</string>
+<key>CFBundleVersion</key><string>13</string>
 <key>CFBundleIconFile</key><string>Lens.icns</string>
 <key>LSUIElement</key><true/>
 <key>NSHighResolutionCapable</key><true/>

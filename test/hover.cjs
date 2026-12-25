@@ -88,7 +88,7 @@ const send=connect(child,{panel(i){reads++;return sampleIds.includes(i) ? logs.p
       const h=root.querySelector('header').getBoundingClientRect();
       return a.left===h.left && b.right===h.right && a.top===b.top;
     })()`));
-    assert.ok(actual.includes('消费$0.0457$0.5760$2.43'),actual);
+    assert.ok(actual.includes('消费$0.0445$0.5600$2.36'),actual);
     assert.ok(!actual.includes('输入已含缓存'));
     assert.equal(await run('getComputedStyle(document.querySelector("#native")).opacity'),'0');
     console.log(await run(`[innerWidth,innerHeight,document.elementFromPoint(${x},${y})?.id,JSON.stringify(document.querySelector('#context-lens-panel').getBoundingClientRect())]`));

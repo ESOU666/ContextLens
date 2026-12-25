@@ -55,10 +55,10 @@ function check(v,n,cost=n*rate){
   edge(c,x);edge(x,y);edge(y,z);edge(z,x);edge(c,x);
   const logs=new Logs(root);
   const d=await logs.panel(c);
-  check(d.total,11,11.8*rate);check(d.turn,4,4.8*rate);check(d.last,1);check(d.first,1);
+  check(d.total,11,11.75*rate);check(d.turn,4,4.75*rate);check(d.last,1);check(d.first,1);
   assert.equal(d.count,4);
   assert.equal(d.recentUSD,(await logs.recent.read()).recentUSD);
-  assert.ok(Math.abs(d.recentUSD-16.8*rate)<1e-10,d.recentUSD);
+  assert.ok(Math.abs(d.recentUSD-16.75*rate)<1e-10,d.recentUSD);
   assert.equal(logs.cache.get(c).total.total,4*1020);
   const oldVersion=logs.files.version;
   for(let i=0;i<3;i++) assert.deepEqual(await logs.panel(c),d);
@@ -68,13 +68,13 @@ function check(v,n,cost=n*rate){
   const read=logs.files.read.bind(logs.files);
   let checks=0;
   logs.files.read=(...args)=>{checks++;return read(...args)};
-  check((await logs.read(c)).total,11,11.8*rate);
+  check((await logs.read(c)).total,11,11.75*rate);
   assert.equal(checks,0);
   fs.appendFileSync(file.get(x),rec(x,11,30,'x3','c2','x3'));
   db.prepare('UPDATE threads SET updated_at=? WHERE id=?').run(Math.floor(now/1000),x);
   const updated=await logs.read(c);
   assert.ok(checks>0);
-  check(updated.total,12,12.8*rate);check(updated.turn,5,5.8*rate);assert.equal(updated.count,5);
+  check(updated.total,12,12.75*rate);check(updated.turn,5,5.75*rate);assert.equal(updated.count,5);
   assert.equal(logs.files.version,oldVersion+1);
   fs.appendFileSync(file.get(c),line('event_msg',5,31,{type:'task_started',turn_id:'c3'}));
   const pending=await logs.read(c);

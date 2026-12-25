@@ -37,7 +37,7 @@ const near=(a,b)=>assert.ok(Number.isFinite(a)&&Math.abs(a-b)<1e-8,a+' vs '+b);
     write(b,fork(b,a,4)+record(b,5,'gpt-5.5')+record(b,6,'gpt-6-astra'),{split:true});
     const child=write(c,fork(c,b,6)+record(b,5)+record(c,6)+record(c,6));
     const logs=new Logs(root);
-    const inherited=2+7.2+5+2+5;
+    const inherited=2+7+5+2+5;
     let result=await logs.read(c);
     near(result.total.usd,inherited+2);
     near(result.turn.usd,2);near(result.last.usd,2);
@@ -48,13 +48,13 @@ const near=(a,b)=>assert.ok(Number.isFinite(a)&&Math.abs(a-b)<1e-8,a+' vs '+b);
     let calls=0;
     logs.history.priorCost=async function(s){calls++;return resolve.call(this,s)};
     result=await logs.read(c);
-    near(result.total.usd,inherited+2+3.6);near(result.turn.usd,3.6);
+    near(result.total.usd,inherited+2+3.5);near(result.turn.usd,3.5);
     assert.equal(calls,0);
-    near((await new Logs(root).read(c)).total.usd,inherited+2+3.6);
+    near((await new Logs(root).read(c)).total.usd,inherited+2+3.5);
     // The time window counts only actual indexed requests, never inherited sums.
-    near((await logs.recent.read()).recentUSD,5+10+2+5+10+2+3.6);
+    near((await logs.recent.read()).recentUSD,5+10+2+5+10+2+3.5);
     write(d,fork(d,a,3)+record(d,3));
-    near((await logs.read(d)).total.usd,2+7.2+2);
+    near((await logs.read(d)).total.usd,2+7+2);
     write(e,fork(e,a,3)+record(e,4)); // checkpoint after the fork
     assert.equal((await logs.read(e)).total.usd,null);
     write(f,fork(f,f,10)+record(f,2)); // cycle

@@ -8,7 +8,7 @@ for(const [model,expected] of [
   ['gpt-5.1-codex-mini',[.25,.025,2]],['gpt-5.2-codex',[1.75,.175,14]],
   ['gpt-5.4-2026-03-05',[2.5,.25,15]],['gpt-5.4-mini',[.75,.075,4.5]],
   ['gpt-5.4-nano',[.2,.02,1.25]],['gpt-5.5',[5,.5,30]],
-  ['gpt-6.1-sol-high',[2,.10,10]],['gpt-6.3-astra',[3.6,.18,18]]
+  ['gpt-6.1-sol-high',[2,.10,10]],['gpt-6.3-astra',[3.5,.175,17.5]]
 ]){
   [[1e6,0,0],[1e6,1e6,0],[0,0,1e6]].forEach(([input,cached,output],i)=>
     near(estimateUSD({input,cached,output},model),expected[i]));
