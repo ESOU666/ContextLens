@@ -8,7 +8,13 @@
   <img src="./preview.png" width="460" alt="Context Lens 的中文用量面板，包含缓存命中、未缓存输入、输出和消费三列对比">
 </p>
 
-预览图使用模拟数据。Context Lens 是非官方本地启动器，界面为简体中文。v1.9.6 按 ChatGPT Desktop 26.1218.102019 的本地日志格式和界面结构适配。
+预览图使用模拟数据。Context Lens 是非官方本地启动器，界面为简体中文。v1.9.7 按 ChatGPT Desktop 26.1218.102019 的本地日志格式和界面结构适配。
+
+## v1.9.7 更新
+
+输入助手更新了六个场景下的 **18 条默认提示词**，以及语气和自动判断规则。续写时更强调保留原话的语气、条件和先后顺序。例如，草稿只追问故障原因时，助手会避免擅自加上修改或上线要求。自动判断会区分查证说法、解释概念和排查具体问题。
+
+未保存过场景设置时，新提示词直接生效。已保存的场景和自建提示词会保留。想给某个内置场景换用新版提示词，打开[场景提示词](INPUT.md#配置自己的场景)，选中该场景，点「恢复默认」，再点「保存并使用」。
 
 ## v1.9.6 更新
 
@@ -21,7 +27,7 @@
 ## 安装与使用
 
 1. 使用 Apple Silicon Mac 和 macOS 14.4 或更高版本。确认官方应用位于 `/Applications/ChatGPT.app`，且含内置 Node 运行时。
-2. 下载 [ContextLens-v1.9.6-macOS-arm64.zip](https://github.com/ESOU666/ContextLens/releases/download/v1.9.6/ContextLens-v1.9.6-macOS-arm64.zip) 并解压。可用 [SHA256SUMS.txt](https://github.com/ESOU666/ContextLens/releases/download/v1.9.6/SHA256SUMS.txt) 核对压缩包。应用在本地签名，未经过 Apple 公证，macOS 可能阻止打开。也可以在审阅源码后自行构建。
+2. 下载 [ContextLens-v1.9.7-macOS-arm64.zip](https://github.com/ESOU666/ContextLens/releases/download/v1.9.7/ContextLens-v1.9.7-macOS-arm64.zip) 并解压。可用 [SHA256SUMS.txt](https://github.com/ESOU666/ContextLens/releases/download/v1.9.7/SHA256SUMS.txt) 核对压缩包。应用在本地签名，未经过 Apple 公证，macOS 可能阻止打开。也可以在审阅源码后自行构建。
 3. 等进行中的任务结束，按 **⌘Q** 完全退出 ChatGPT。将 **Context Lens.app** 拖入「应用程序」，升级时替换旧版，再双击 **Context Lens** 启动。需要自动接管时可按下节说明开启。
 4. 打开本地 Codex 聊天，悬停在输入框下方的小圆环上。原生圆环缺失时，启动器会尝试在模型按钮旁补一个虚线圆环。
 

@@ -143,7 +143,7 @@ function server(signal,work,{launch=spawn}={}){
   }
   return {
     async init(){
-      await call('initialize',{clientInfo:{name:'context_lens',title:'Context Lens',version:'1.9.6'},
+      await call('initialize',{clientInfo:{name:'context_lens',title:'Context Lens',version:'1.9.7'},
         capabilities:{experimentalApi:true,requestAttestation:false}});
       write({method:'initialized',params:{}});
     },
