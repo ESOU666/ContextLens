@@ -38,7 +38,9 @@ function check(v,n,cost=n*rate){
   db.exec('CREATE TABLE threads(id TEXT PRIMARY KEY,rollout_path TEXT,updated_at INTEGER);CREATE TABLE thread_spawn_edges(parent_thread_id TEXT,child_thread_id TEXT)');
   write(a,rec(a,1,1,'a1','a1','a1')+rec(a,2,9,'a2','a2','a2'));
   write(b,fork(b,a,2,5)+rec(b,2,10,'b1','b1','b1')+rec(b,3,20,'b2','b2','b2'));
-  write(c,fork(c,b,3,15)+rec(c,3,21,'c1','c1','c1')+rec(c,4,23,'c2','c2','c2'));
+  write(c,fork(c,b,3,15)+rec(c,3,21,'c1','c1','c1')+
+    line('event_msg',undefined,22,{type:'task_started',turn_id:'c2',model_context_window:486400})+
+    rec(c,4,23,'c2','c2','c2'));
   // Only a1, b1, c1 and c2 were inherited or produced by C. A reused
   // agent answering after the first fork must not leak into C's history.
   write(u,rec(u,1,2,'u1','a1','u1')+rec(u,2,7,'u2','a1','u2')+rec(u,3,9,'u3','a2','u3'),true);
@@ -56,26 +58,43 @@ function check(v,n,cost=n*rate){
   const logs=new Logs(root);
   const d=await logs.panel(c);
   check(d.total,11,11.75*rate);check(d.turn,4,4.75*rate);check(d.last,1);check(d.first,1);
-  assert.equal(d.count,4);
+  assert.equal(d.count,4);assert.equal(d.limit,486400);
   assert.equal(d.recentUSD,(await logs.recent.read()).recentUSD);
   assert.ok(Math.abs(d.recentUSD-16.75*rate)<1e-10,d.recentUSD);
   assert.equal(logs.cache.get(c).total.total,4*1020);
   const oldVersion=logs.files.version;
   for(let i=0;i<3;i++) assert.deepEqual(await logs.panel(c),d);
   assert.equal(logs.files.version,oldVersion);
+  // A window-only update must reach the panel on the very next read. No
+  // request, agent usage, timestamp, or cost should change in the process.
+  const windowUpdate=(t,limit)=>fs.appendFileSync(file.get(c),line('event_msg',undefined,t,
+    {type:'token_count',info:{model_context_window:limit}}));
+  const initial=structuredClone(d);
+  windowUpdate(28,395200);
+  assert.deepEqual(await logs.panel(c),{...initial,limit:395200});
+  assert.equal(logs.files.version,oldVersion+1);
   db.prepare('UPDATE threads SET updated_at=?').run(Math.floor(now/1000)-14400);
-  await logs.read(c);
+  const historical=structuredClone(await logs.read(c));
+  assert.equal(historical.limit,395200);
   const read=logs.files.read.bind(logs.files);
   let checks=0;
-  logs.files.read=(...args)=>{checks++;return read(...args)};
+  logs.files.read=(...args)=>{if(args[2])checks++;return read(...args)};
   check((await logs.read(c)).total,11,11.75*rate);
+  // The fast path should reuse historical agent totals, but not the
+  // window from the previous snapshot. Only the parent file has grown.
+  windowUpdate(29,486400);
+  assert.deepEqual(await logs.read(c),{...historical,limit:486400});
+  assert.deepEqual(await logs.read(c),{...historical,limit:486400});
   assert.equal(checks,0);
+  const beforeAgent=logs.files.version;
+  assert.equal(beforeAgent,oldVersion+2);
   fs.appendFileSync(file.get(x),rec(x,11,30,'x3','c2','x3'));
   db.prepare('UPDATE threads SET updated_at=? WHERE id=?').run(Math.floor(now/1000),x);
   const updated=await logs.read(c);
   assert.ok(checks>0);
   check(updated.total,12,12.75*rate);check(updated.turn,5,5.75*rate);assert.equal(updated.count,5);
-  assert.equal(logs.files.version,oldVersion+1);
+  assert.equal(logs.files.version,beforeAgent+1);
+  assert.equal(updated.limit,486400);
   fs.appendFileSync(file.get(c),line('event_msg',5,31,{type:'task_started',turn_id:'c3'}));
   const pending=await logs.read(c);
   assert.equal(pending.pending,true);assert.equal(pending.turn,null);check(pending.last,1);
@@ -84,6 +103,33 @@ function check(v,n,cost=n*rate){
   const unknown=await logs.read(c);
   check(unknown.turn,2,null);check(unknown.total,14,null);check(unknown.last,1);
   assert.equal(unknown.count,2);
+  // A cached agent's review record still belongs to the agent totals.
+  // Only the separate rolling sum excludes its unpriced request.
+  write(q,rec(q,1,33,'q1','c3','q1','codex-auto-review'));
+  const shared=new Logs(root);
+  const reviewed=await shared.read(c);
+  check(reviewed.turn,2,null);check(reviewed.total,14,null);
+  const recent=(await shared.recent.read()).recentUSD;
+  assert.ok(Math.abs(recent-3.75*rate)<1e-10,recent); // Only x1, x2 (Astra), x3 have an active index.
+  // New records without cumulative fields still advance the parent receipt
+  // and request count. Progress-only appends must not rebuild the sums.
+  const parent=crypto.randomUUID(),child=crypto.randomUUID();
+  const partial=n=>line('token_usage_record',n,40+n,{thread_id:parent,turn_id:'p',model:'gpt-6.2-sol',
+    response_id:'partial-'+n,usage:usage(n)});
+  write(parent,partial(1));
+  write(child,rec(child,1,39,'child','p','nested'));
+  edge(parent,child);
+  const firstRead=await shared.read(parent);
+  assert.equal(firstRead.count,2);
+  const combined=shared.cache.get(parent).agents.result;
+  fs.appendFileSync(file.get(child),line('event_msg',2,42,{type:'token_count',info:{model_context_window:70500}}));
+  assert.deepEqual(await shared.read(parent),firstRead);
+  assert.equal(shared.cache.get(parent).agents.result,combined);
+  fs.appendFileSync(file.get(parent),partial(2));
+  const next=await shared.read(parent);
+  assert.equal(next.count,3);
+  assert.equal(next.last.total,2040);
+  assert.equal(next.contextTokens,2040);
   console.log('nested agents, reuse, deduplication, fork cutoffs, incremental updates and recent totals passed');
  }finally{db.close();fs.rmSync(root,{recursive:true,force:true})}
 })().catch(err=>{console.error(err);process.exitCode=1});

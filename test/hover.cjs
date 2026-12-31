@@ -43,11 +43,15 @@ const data={last:usage(120800,118000,800,320),turn:usage(800000,700000,5000,2000
   count:8,limit:486400,stamp:new Date(2020,0,1,12,34,56).getTime()};
 for(const col of [data.last,data.turn,data.total]) col.usd=estimateUSD(col,'gpt-6.3-astra');
 data.recentUSD=3.75;data.remaining=64;
-let reads=0,success=false;
+let reads=0,success=false,pause;
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
-const timeout=setTimeout(()=>{console.error('test timeout');child.kill();process.exitCode=1},24000);
+const timeout=setTimeout(()=>{console.error('test timeout');child.kill();process.exitCode=1},35000);
 child.on('exit',()=>{fs.rmSync(dir,{recursive:true,force:true});clearTimeout(timeout);if(!success)process.exitCode=1});
-const send=connect(child,{panel(i){reads++;return sampleIds.includes(i) ? logs.panel(i) : i===id?data:{recentUSD:0,remaining:null}}},u=>u===url,async sid=>{
+const send=connect(child,{panel(i){
+  reads++;
+  if(pause){const ticket=pause;pause=null;ticket.started.resolve();return ticket.promise}
+  return sampleIds.includes(i) ? logs.panel(i) : i===id?data:{recentUSD:0,remaining:null};
+}},u=>u===url,async sid=>{
   function call(method,params={}){return new Promise(resolve=>send(method,params,sid,resolve))}
   async function run(expression){const r=await call('Runtime.evaluate',{expression,returnByValue:true});return r?.result?.value}
   try{
@@ -137,6 +141,50 @@ const send=connect(child,{panel(i){reads++;return sampleIds.includes(i) ? logs.p
       const label=(100*v.last.total/v.limit).toFixed(1)+'%';
       assert.ok(report?.includes('最近记录') && report.includes(label) && report.includes(v.total.total.toLocaleString('en-US')));
       console.log('fallback hover verified', label);
+      if(sample===id){
+        const arc=`document.querySelector('${ring}').firstElementChild.style`;
+        const props='target.__reactFiber$test.return.memoizedProps';
+        data.contextTokens=197600;
+        await waitForPanel('40.6% 已用');
+        const before={...data};
+        const hold=pause={...Promise.withResolvers(),started:Promise.withResolvers()};
+        await hold.started.promise;
+        data.limit=395200;
+        assert.ok((await waitForPanel('50.0% 已用')).includes('197,600 / 395,200'));
+        assert.match(await run(arc+'.background'),/50%/);
+        hold.resolve(before);await wait(150);
+        assert.ok((await run(content)).includes('50.0% 已用'),'a late result must not revert the window');
+        // Incomplete native state must not combine a new denominator with
+        // the log numerator. Trigger the same render as a toolbar update.
+        await run(props+'.contextUsage={contextWindow:486400};target.dataset.threadId="'+id+'"');
+        await wait(150);
+        assert.ok((await run(content)).includes('197,600 / 395,200'));
+        await run(props+'.contextUsage.usedTokens=121600;target.removeAttribute("data-thread-id")');
+        await waitForPanel('25.0% 已用');
+        assert.match(await run(arc+'.background'),/25%/);
+        await run('delete '+props+'.contextUsage;target.dataset.threadId="'+id+'"');
+        await waitForPanel('50.0% 已用');
+        data.contextTokens=0;
+        await waitForPanel('剩余 395,200');
+        assert.match(await run(arc+'.background'),/\s0%/);
+        data.contextTokens=null;
+        await waitForPanel('上下文窗口—');
+        assert.equal(await run(arc+'.borderStyle'),'dotted');
+        assert.equal(await run(arc+'.background'),'');
+        data.contextTokens=98800;
+        await waitForPanel('98,800 / 395,200');
+        await move(10,10);await wait(100);
+        assert.equal(await run(arc+'.borderStyle'),'dotted');
+        const idleReads=reads;
+        await run(props+'.contextUsage={contextWindow:395200,usedTokens:197600};target.removeAttribute("data-thread-id")');
+        await wait(180);
+        assert.match(await run(arc+'.background'),/50%/);
+        await run('delete '+props+'.contextUsage;target.dataset.threadId="'+id+'"');
+        await wait(100);
+        assert.equal(await run(arc+'.borderStyle'),'dotted');
+        assert.equal(reads,idleReads);
+        console.log('same-turn limit, late response, native pair, zero, missing snapshot and idle fallback passed');
+      }
       await move(10,10);
     }
     await run('composer.insertBefore(el,target)');

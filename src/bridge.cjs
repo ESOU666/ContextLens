@@ -10,11 +10,12 @@ function local(url){
 }
 
 // Private inherited pipes, no debugging socket, HTTP server or remote endpoint.
-function connect(child, logs, allowed=local, onReady=()=>{}, onFailure=()=>{}){
+function connect(child, logs, allowed=local, onReady=()=>{}, onFailure=()=>{}, makeInput=null){
   const input=child.stdio[3], output=child.stdio[4];
   const panel=fs.readFileSync(path.join(__dirname,'panel.js'),'utf8');
+  if(require.main===module)makeInput=require('./input/channel.cjs').channel({logs});
   const targets=new Map(), sessions=new Map(), pending=new Map();
-  let serial=0, tail='', ready=false;
+  let serial=0, ready=false;
   const fail=()=>{ if(!ready){ready=true;onFailure()} };
   const deadline=setTimeout(fail,25000); deadline.unref();
   const send=(method,params={},sessionId,then)=>{
@@ -31,7 +32,9 @@ function connect(child, logs, allowed=local, onReady=()=>{}, onFailure=()=>{}){
     send('Runtime.evaluate',{expression:'location.href',returnByValue:true},sid,res=>{
       const url=res?.result?.value;
       if (!url || !allowed(url) || !sessions.has(sid)) return;
-      const js='if(location.href==='+JSON.stringify(url)+'){'+panel+'\n}';
+      if(makeInput)target.writing??=makeInput();
+      const js='if(window===top && location.href==='+JSON.stringify(url)+'){'+panel+
+        '\n'+(target.writing?.script||'')+'\n}';
       send('Runtime.evaluate',{expression:js+';!!window.__contextLens',returnByValue:true},sid,r=>{
         if(r?.result?.value===true && !ready){ready=true;clearTimeout(deadline);onReady(sid)}
       });
@@ -47,6 +50,7 @@ function connect(child, logs, allowed=local, onReady=()=>{}, onFailure=()=>{}){
       if (!sid) {targets.delete(id);return}
       targets.set(id,sid);sessions.set(sid,{url:info.url,id,time:0});
       send('Page.enable',{},sid);
+      if(makeInput)send('Runtime.addBinding',{name:'__lensInputRequest'},sid);
       send('Runtime.addBinding',{name:'__lensRequest'},sid,()=>install(sid));
     });
   }
@@ -58,12 +62,32 @@ function connect(child, logs, allowed=local, onReady=()=>{}, onFailure=()=>{}){
     if(m.method==='Target.targetCreated'||m.method==='Target.targetInfoChanged') return target(p.targetInfo);
     if(m.method==='Target.detachedFromTarget'||m.method==='Target.targetDestroyed'){
       const id=p.targetId||sessions.get(p.sessionId)?.id;
-      sessions.delete(p.sessionId||targets.get(id));targets.delete(id);return;
+      const key=p.sessionId||targets.get(id);
+      sessions.get(key)?.writing?.close();
+      sessions.delete(key);targets.delete(id);return;
     }
     const s=sessions.get(sid);
     if (!s) return;
-    if(m.method==='Page.frameNavigated' && !p.frame.parentId) s.url=p.frame.url;
+    if(m.method==='Page.frameNavigated' && !p.frame.parentId){
+      s.writing?.close();s.writing=null;s.url=p.frame.url;
+    }
     if(m.method==='Page.domContentEventFired') return install(sid);
+    if(m.method==='Runtime.bindingCalled'&&p.name==='__lensInputRequest'&&allowed(s.url)){
+      const writing=s.writing, request=writing?.decode(p.payload);
+      if(!request)return;
+      const contextId=p.executionContextId;
+      send('Runtime.evaluate',{expression:'window===top && window.__contextLensInput ? location.href : null',
+        contextId,returnByValue:true},sid,r=>{
+        const url=r?.result?.value;
+        if(!url||!allowed(url)||sessions.get(sid)?.writing!==writing)return;
+        writing.handle(request,args=>{
+          if(sessions.get(sid)?.writing!==writing)return;
+          send('Runtime.evaluate',{expression:'if(window===top && location.href==='+JSON.stringify(url)+
+            '){window.__contextLensInput?.(...'+args+')}',contextId},sid);
+        });
+      });
+      return;
+    }
     if(m.method!=='Runtime.bindingCalled'||p.name!=='__lensRequest'||!allowed(s.url)||p.payload.length>96) return;
     let a;
     try {a=JSON.parse(p.payload)} catch {return}
@@ -84,12 +108,29 @@ function connect(child, logs, allowed=local, onReady=()=>{}, onFailure=()=>{}){
     });
   }
   input.on('error',fail);output.on('error',fail);
+  // Decode split UTF-8 sequences in the stream. Scan each chunk once, joining
+  // a large attachment frame only when its terminating NUL arrives.
+  const fragments=[];
   output.setEncoding('utf8');
-  output.on('data',s=>{
-    const parts=(tail+s).split('\0');tail=parts.pop();
-    for (const part of parts) if(part)message(JSON.parse(part));
+  output.on('data',chunk=>{
+    let start=0;
+    for(let end;(end=chunk.indexOf('\0',start))!==-1;){
+      let frame=chunk.slice(start,end);
+      start=end+1;
+      if(fragments.length){
+        fragments.push(frame);
+        frame=fragments.join('');
+        fragments.length=0;
+      }
+      if(frame)message(JSON.parse(frame));
+    }
+    if(start<chunk.length)fragments.push(chunk.slice(start));
   });
-  child.once('exit',()=>clearTimeout(deadline));
+  child.once('exit',()=>{
+    clearTimeout(deadline);
+    for(const s of sessions.values())s.writing?.close();
+    sessions.clear();
+  });
   send('Target.setDiscoverTargets',{discover:true,filter:[{type:'page'}]});
   return send;
 }

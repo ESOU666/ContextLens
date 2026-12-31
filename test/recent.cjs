@@ -2,7 +2,7 @@
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
 const {zstdCompressSync}=require('node:zlib');
-const {Logs}=require('../src/usage.cjs');
+const {Logs,estimateUSD}=require('../src/usage.cjs');
 const {DatabaseSync}=require('node:sqlite');
 
 (async()=>{
@@ -52,6 +52,27 @@ const {DatabaseSync}=require('node:sqlite');
     db.prepare('DELETE FROM threads WHERE id=?').run(b);
     fs.unlinkSync(archived);fs.unlinkSync(copy);
     const snap=row(now-1,'event_msg',{type:'token_count',info:{last_token_usage:usage,total_token_usage:usage}});
+    // Review usage is excluded per request, without hiding other models in
+    // the same file or discarding the latest account quota snapshot.
+    const review='codex-auto-review';
+    assert.equal(estimateUSD({input:100,cached:0,output:1},review),null);
+    fs.writeFileSync(active,quota(now-300,22)+record(now-250,a,'review',review));
+    const mixed=new Logs(root);
+    assert.deepEqual(await mixed.recent.read(now),{recentUSD:0,remaining:78});
+    assert.equal((await mixed.read(a)).last.usd,null);
+    fs.appendFileSync(active,row(now-200,'turn_context',{model:review,turn_id:'t'})+
+      record(now-150,a,'context-review',null)+record(now-100,a,'paid')+
+      record(now-90,a,'replayed',review));
+    fs.writeFileSync(archived,zstdCompressSync(record(now-80,b,'replayed')));
+    index.run(b,archived.slice(0,-4),now/1000-1);
+    assert.deepEqual(await mixed.recent.read(now),{recentUSD:4,remaining:78});
+    fs.appendFileSync(active,record(now-50,a,'lookalike','codex-auto-review-other'));
+    assert.equal((await mixed.recent.read(now)).recentUSD,null);
+    fs.writeFileSync(active,row(now-2,'turn_context',{model:review})+snap);
+    assert.equal((await new Logs(root).recent.read(now)).recentUSD,2);
+    fs.unlinkSync(archived);
+    assert.equal((await new Logs(root).recent.read(now)).recentUSD,null);
+    db.prepare('DELETE FROM threads WHERE id=?').run(b);
     fs.writeFileSync(active,quota(now-4*hour,66)+row(now-2,'turn_context',{model:'gpt-6.2-sol'})+snap+snap);
     assert.deepEqual(await new Logs(root).recent.read(now),{recentUSD:2,remaining:34});
     fs.writeFileSync(active,quota(now-4*hour,60));

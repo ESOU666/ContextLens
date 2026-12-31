@@ -50,8 +50,10 @@
   `);
   document.adoptedStyleSheets=[...document.adoptedStyleSheets,nativeTip];
 
-  let anchor, box, root, timer, key, seq=0, lastHTML='';
+  let anchor, box, root, timer, key, sheet, seq=0, accepted=0, lastHTML='';
+  let lastData,liveWindow,liveUsed;
   const fallbackTargets=new WeakMap();
+  const validUsage=(limit,used)=>Number.isSafeInteger(limit)&&limit>0&&Number.isSafeInteger(used)&&used>=0;
   function context(el) {
     // A fallback ring is ours, so its React context belongs to the adjacent control.
     el=fallbackTargets.get(el) || el;
@@ -63,7 +65,8 @@
     for(let node=fiber,i=0;node && i<85;node=node.return,i++){
       const p=node.memoizedProps;
       if (!p) continue;
-      if (p.contextUsage?.contextWindow>0) usage??=p.contextUsage;
+      const live=p.contextUsage;
+      if (live && validUsage(live.contextWindow,live.usedTokens)) usage??=live;
       const values=[p.value?.kind==="local" ? p.value.conversationId : null,p.conversationId,p.threadId,p.thread?.id,p.conversation?.id,p['data-conversation-id'],p.routeConversationId];
       if (!id) id=values.find(v=>typeof v==='string' && idPattern.test(v));
       // In the current React compiler's composer cache the conversation ID is
@@ -95,6 +98,19 @@
   const modelSelector='[data-composer-navigation-target="reasoning"]';
   const nativeSelector='span[role="img"][aria-label]';
   const fallbackSelector='[data-context-lens-ring]';
+  const percent=(used,limit)=>Math.min(100,100*used/limit);
+  const painted=new WeakMap();
+  function paint(ring,pc){
+    if(painted.get(ring)===pc)return;
+    const style=ring.firstElementChild.style;
+    style.border=pc==null?'2px dotted currentColor':'none';
+    style.background=pc==null?'':'conic-gradient(currentColor '+pc+'%, color-mix(in srgb,currentColor 24%,transparent) 0)';
+    style.mask=pc==null?'':'radial-gradient(closest-side,transparent 66%,black 72%)';
+    painted.set(ring,pc);
+  }
+  function paintLive(ring,usage){
+    paint(ring,usage?percent(usage.usedTokens,usage.contextWindow):null);
+  }
   const visible=el=>el.getClientRects().length && getComputedStyle(el).visibility!=='hidden';
   function isNative(el) {
     return !fallbackTargets.has(el) && /\d\s*[%％]/.test(el.ariaLabel||'') &&
@@ -110,7 +126,7 @@
       const native=own(nativeSelector).some(el=>isNative(el) && visible(el));
       const target=!native && (own(modelSelector).find(visible) ||
         own('[data-composer-navigation-target="permissions"],[data-composer-navigation-target="add-context"]').find(visible));
-      const id=target && context(target).id;
+      const {id,usage}=target?context(target):{};
       let ring;
       for(const el of old){
         if(id && !ring && fallbackTargets.get(el)===target && el.dataset.contextLensRing===id){
@@ -120,7 +136,11 @@
           el.remove();
         }
       }
-      if (!id || ring) continue;
+      if (!id) continue;
+      if (ring) {
+        if (ring!==anchor) paintLive(ring,usage);
+        continue;
+      }
       ring=document.createElement('span');
       ring.dataset.contextLensRing=id;
       ring.setAttribute('role','img');
@@ -130,9 +150,11 @@
       arc.style.cssText='display:block;width:13px;height:13px;border-radius:50%;box-sizing:border-box;border:2px dotted currentColor;pointer-events:none';
       ring.append(arc);
       fallbackTargets.set(ring,target);
+      if(usage)paintLive(ring,usage);
       if(target.matches(modelSelector)) target.before(ring);
       else target.after(ring);
     }
+    if(anchor)refreshLive(context(anchor));
   }
   // Avoid polling the page or reading session files while idle.
   let queued=false;
@@ -142,9 +164,15 @@
   const changes=new MutationObserver(records=>{
     if (queued) return;
     for(const r of records){
+      // Editing a paragraph does not replace a toolbar or a usage ring.
+      if(r.type==='childList'){
+        if(r.addedNodes.length<=1 && r.removedNodes.length<=1 &&
+           r.addedNodes[0]?.nodeType!==1 && r.removedNodes[0]?.nodeType!==1)continue;
+        if(r.target.closest?.('.ProseMirror[contenteditable="true"],textarea'))continue;
+      }else if(r.attributeName==='aria-label' && !r.target.matches('span[role="img"]'))continue;
       if(r.target.nodeType===1 && r.target.closest(composerSelector)) return scheduleRings();
       for(const node of r.addedNodes){
-        if(node.nodeType===1 && (node.matches(composerSelector) || node.querySelector(composerSelector)))
+        if(node.nodeType===1 && (node.matches(composerSelector) || (node.firstElementChild && node.querySelector(composerSelector))))
           return scheduleRings();
       }
     }
@@ -154,14 +182,23 @@
   window.addEventListener('resize',scheduleRings);
   window.addEventListener('popstate',scheduleRings);
   document.addEventListener('pointerover',e=>{
-    if(e.target.closest?.(composerSelector) && !e.target.closest(fallbackSelector)) scheduleRings();
+    const composer=e.target.closest?.(composerSelector);
+    if(composer && !composer.contains(e.relatedTarget) && !e.target.closest(fallbackSelector)) scheduleRings();
   },true);
   scheduleRings();
   function clearPanel(){
     box?.remove();box=root=null;lastHTML='';
   }
+  function resetView(){
+    accepted=seq;
+    lastData=liveWindow=liveUsed=undefined;
+    clearPanel();
+  }
   function end(){
-    clearInterval(timer);seq++;anchor=key=null;clearPanel();
+    // A log-only arc is a hover snapshot. Never leave it frozen after
+    // polling stops. A live native reading can still drive the fallback.
+    if(anchor?.isConnected && fallbackTargets.has(anchor))paintLive(anchor,context(anchor).usage);
+    clearInterval(timer);anchor=key=null;resetView();
   }
   function position(){
     const r=anchor.getBoundingClientRect(), w=box.offsetWidth,h=box.offsetHeight;
@@ -171,25 +208,26 @@
     box.style.left=Math.max(8,Math.min(innerWidth-w*scale-8, r.left+r.width/2-w*scale/2))+'px';
     box.style.top=(r.top>=h*scale+14 ? r.top-h*scale-6 : r.bottom+6)+'px';
   }
-  function draw(data,notice){
-    const {usage}=context(anchor);
-    const limit=usage?.contextWindow || data?.limit, used=usage?.usedTokens ?? data?.last?.total;
-    if (!limit || !Number.isFinite(used) || used<0) {
+  function draw(data,notice,usage){
+    liveWindow=usage?.contextWindow;
+    liveUsed=usage?.usedTokens;
+    // Take both numbers from the same source. A prediction can be the
+    // latest paid request without occupying any space in the main chat.
+    const logged=data && 'contextTokens' in data ? data.contextTokens : data?.last?.total;
+    const limit=usage?usage.contextWindow:data?.limit;
+    const used=usage?usage.usedTokens:logged;
+    const hasWindow=validUsage(limit,used);
+    const pc=hasWindow?percent(used,limit):null;
+    if(fallbackTargets.has(anchor))paint(anchor,pc);
+    if (!hasWindow && !data?.last) {
       return render('<section><header>上下文窗口</header><small>'+(notice || '缺少上下文数据')+'</small></section>');
-    }
-    const pc=Math.min(100,100*used/limit);
-    if (fallbackTargets.has(anchor) && data?.last) {
-      const arc=anchor.firstElementChild;
-      arc.style.border='none';
-      arc.style.background='conic-gradient(currentColor '+pc+'%, color-mix(in srgb,currentColor 24%,transparent) 0)';
-      arc.style.mask='radial-gradient(closest-side,transparent 66%,black 72%)';
     }
     const cols=[data?.last,data?.turn,data?.total];
     function row(label,get,cls=''){
       return '<div class="line '+cls+'"><span>'+label+'</span>'+cols.map(v=>'<span>'+get(v)+'</span>').join('')+'</div>';
     }
-    const heading=`<section>
-      <header>${usage?.contextWindow?'上下文窗口':'上下文窗口 · 最近记录'}<span>${pc.toFixed(1)}% 已用</span></header>
+    const heading=!hasWindow?'<section><header>上下文窗口<span>—</span></header>':`<section>
+      <header>${usage?'上下文窗口':'上下文窗口 · 最近记录'}<span>${pc.toFixed(1)}% 已用</span></header>
       <div class="bar"><div style="width:${pc}%;${pc>85?'background:#ffca87':''}"></div></div>
       <div class="pair"><small>${fmt(used)} / ${fmt(limit)}</small><small>剩余 ${fmt(Math.max(0,limit-used))}</small></div>`;
     const remaining=Number.isFinite(data?.remaining) ? data.remaining+'%' : '—';
@@ -218,23 +256,26 @@
     if(!box){
       box=document.createElement('div');box.id='context-lens-panel';
       root=box.attachShadow({mode:'open'});
+      if(!sheet){sheet=new CSSStyleSheet();sheet.replaceSync(style)}
+      root.adoptedStyleSheets=[sheet];
       document.body.append(box);
     }
     if(lastHTML!==html){
-      const css=new CSSStyleSheet();css.replaceSync(style);root.adoptedStyleSheets=[css];
       // All interpolations above are numbers, locally formatted time, or fixed text.
       const template=document.createElement('template');template.innerHTML=html;
       root.replaceChildren(template.content);lastHTML=html;
     }
     position();
   }
+  function refreshLive({id,usage}){
+    if(key!==id) {resetView();key=id}
+    if(!box||liveWindow!==usage?.contextWindow||liveUsed!==usage?.usedTokens)
+      draw(lastData,!id?'暂时无法识别此会话':lastData===undefined?'正在读取用量…':'未找到本地用量明细',usage);
+  }
   function request(){
     if (!anchor?.isConnected) return end();
-    const {id}=context(anchor);
-    if(key!==id) {clearPanel();key=id;seq++}
-    if(!id) return draw(null,'暂时无法识别此会话');
-    if(!box) draw(null,'正在读取用量…');
-    window.__lensRequest(JSON.stringify([key,seq]));
+    refreshLive(context(anchor));
+    if(key)window.__lensRequest(JSON.stringify([key,++seq]));
   }
   function over(e){
     const icon=e.target.closest?.(nativeSelector);
@@ -246,8 +287,17 @@
     if(anchor && anchor.contains(e.target) && !anchor.contains(e.relatedTarget)) end();
   },true);
   window.addEventListener('blur',end);
+  window.addEventListener('pagehide',end);
+  document.addEventListener('visibilitychange',()=>{if(document.hidden)end()});
   window.__contextLens=(id,n,data)=>{
-    if(n!==seq || key!==id || !anchor?.isConnected || context(anchor).id!==id) return;
-    try { draw(data,'未找到本地用量明细') } catch { clearPanel() }
+    // Slow reads may overlap. Accept each reply only if it moves the view
+    // forward, even when the next one-second poll has already started.
+    if(!Number.isSafeInteger(n)||n<=accepted||n>seq||key!==id||!anchor?.isConnected)return;
+    const state=context(anchor);
+    if(state.id!==id)return;
+    accepted=n;lastData=data;
+    try { draw(data,'未找到本地用量明细',state.usage) } catch { clearPanel() }
   };
+  window.__contextLens.scope=context;
+  window.__contextLens.refresh=()=>{if(anchor){accepted=seq;request()}};
 })();

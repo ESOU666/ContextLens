@@ -16,6 +16,8 @@ near(estimateUSD({...mix,cached:0,output:0},astra),3.50);
 near(estimateUSD({...mix,input:0,cached:0,output:1e6},astra),17.50);
 near(estimateUSD(mix,'gpt-6.2-astra'),5.76);
 assert.equal(estimateUSD(mix,'unknown'),null);
+assert.equal(estimateUSD(mix,astra,'ultrafast'),null);
+assert.equal(estimateUSD(mix,sol,'unknown-tier'),null);
 assert.equal(estimateUSD({...mix,cached:null},sol),null);
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'lens-cost-'));
 try {

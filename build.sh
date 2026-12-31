@@ -9,6 +9,11 @@ if (( $# > 1 )) || [[ "$mode" != --auto && "$mode" != --install && "$mode" != --
   exit 2
 fi
 
+# Optional per-checkout builder. Exported source trees use the standard build below.
+if [[ -d .git ]] && driver="$(git config --local --get contextlens.buildDriver)"; then
+  exec /usr/bin/python3 "$driver" "$mode"
+fi
+
 # Only discard the staging directories made by this invocation.
 dir="$(mktemp -d "$PWD/.context-lens.XXXXXX")"
 stage=''
@@ -48,6 +53,12 @@ cp src/{panel.js,bridge.cjs,usage.cjs} "$out/Resources/"
 for script in "$out"/Resources/*.{js,cjs}; do
   /Applications/ChatGPT.app/Contents/Resources/node --check "$script"
 done
+# Only ship the input assistant's runtime files.
+mkdir "$out/Resources/input"
+cp src/input/{accounting.cjs,channel.cjs,codex.cjs,composer.css,composer.js,desktop.cjs,editor.js,prompts.cjs,sampler.cjs} "$out/Resources/input/"
+node='/Applications/ChatGPT.app/Contents/Resources/node'
+for script in "$out"/Resources/input/*.{js,cjs}; do "$node" --check "$script"; done
+"$node" --no-warnings --test test/input.cjs test/input-sampling.cjs test/input-accounting.cjs
 swift -module-cache-path "$dir/ModuleCache" src/icon.swift "$dir/Lens.iconset"
 iconutil -c icns "$dir/Lens.iconset" -o "$out/Resources/Lens.icns"
 codesign --force --sign - "$dir/$app"

@@ -17,6 +17,13 @@ append(record(id,1,'a',0));append(record(id,1,'a',0));
 const second=record(id,2,'a',99);
 fs.appendFileSync(f,second.slice(0,66));
 assert.equal((await reader.read(id)).count,1);
+const open=fs.createReadStream;
+let extraReads=0;
+fs.createReadStream=(...args)=>{extraReads++;return open(...args)};
+try{
+  for(let i=0;i<3;i++)assert.equal((await reader.read(id)).count,1);
+  assert.equal(extraReads,0,'unchanged partial tail should not be read again');
+}finally{fs.createReadStream=open}
 append(second.slice(66));
 assert.equal((await reader.read(id)).last.cached,99);
 assert.equal((await reader.read(id)).first.cached,0);
